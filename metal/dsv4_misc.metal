@@ -3868,7 +3868,26 @@ kernel void kernel_glm_attention_indexed_decode_exact_value(
     out[d] = glm_quant_dot_row_tg_f32(args.value_type, row, lora_sum, args.kv_lora_dim);
 }
 
-kernel void kernel_glm_attention_indexed_decode(
+template <bool SHARED_SCORES>
+inline void glm_decode_scores_barrier() {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <>
+inline void glm_decode_scores_barrier<false>() {
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+}
+
+/* Shared implementation for GLM indexed decode attention.
+ * When SHARED_SCORES is true, scores[] lives in threadgroup memory right after
+ * red[256] (the fast path for windows whose total scratch fits in the device's
+ * 32 KiB threadgroup memory limit).  For larger windows (e.g. long GLM-5.3 MTP
+ * draft sessions past 7,424 positions at kv_lora_dim=512), SHARED_SCORES is
+ * false and scores[] is staged in a per-head slice of device memory while
+ * red[256] and lora_sum[kv_lora_dim] remain in threadgroup memory.  Each thread
+ * executes the exact same arithmetic in the same order in both layouts. */
+template <bool SHARED_SCORES, typename ScoresPtr>
+static inline void glm_attention_indexed_decode_impl(
         constant ds4_metal_args_glm_attention_indexed_decode & args,
         device const char *q,
         device const char *qk_low,
@@ -3877,17 +3896,13 @@ kernel void kernel_glm_attention_indexed_decode(
         device const char *value_weight,
         device const uint32_t *selected,
         device char *heads,
-        threadgroup float *scratch [[threadgroup(0)]],
-        uint tid [[thread_index_in_threadgroup]],
-        ushort3 ntg_u [[threads_per_threadgroup]],
-        uint3 tgpig [[threadgroup_position_in_grid]]) {
-    const uint head = tgpig.x;
-    if (head >= args.n_head || args.n_selected == 0u) return;
-    const uint nth = ntg_u.x;
+        threadgroup float *red,
+        ScoresPtr scores,
+        threadgroup float *lora_sum,
+        uint head,
+        uint tid,
+        uint nth) {
     const uint qk_dim = args.qk_nope + args.qk_rope;
-    threadgroup float *red = scratch;
-    threadgroup float *scores = scratch + 256u;
-    threadgroup float *lora_sum = scores + args.n_selected;
 
     device const float *qh =
         (device const float *)(q + (uint64_t)head * qk_dim * sizeof(float));
@@ -3975,7 +3990,7 @@ kernel void kernel_glm_attention_indexed_decode(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         const float denom = max(red[0], 1.0e-20f);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glm_decode_scores_barrier<SHARED_SCORES>();
 
         for (uint j0 = tid * 2u; j0 < args.kv_lora_dim; j0 += nth * 2u) {
             const uint j1 = j0 + 1u;
@@ -4074,7 +4089,7 @@ kernel void kernel_glm_attention_indexed_decode(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float denom = max(red[0], 1.0e-20f);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    glm_decode_scores_barrier<SHARED_SCORES>();
 
     for (uint j0 = tid; j0 < args.kv_lora_dim; j0 += nth * 2u) {
         const uint j1 = j0 + nth;
@@ -4131,6 +4146,55 @@ kernel void kernel_glm_attention_indexed_decode(
             out[d] = glm_quant_dot_row_tg_f32(args.value_type, row, lora_sum, args.kv_lora_dim);
         }
     }
+}
+
+kernel void kernel_glm_attention_indexed_decode(
+        constant ds4_metal_args_glm_attention_indexed_decode & args,
+        device const char *q,
+        device const char *qk_low,
+        device const char *kv_lora_cache,
+        device const char *k_rope_cache,
+        device const char *value_weight,
+        device const uint32_t *selected,
+        device char *heads,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    const uint head = tgpig.x;
+    if (head >= args.n_head || args.n_selected == 0u) return;
+    threadgroup float *red = scratch;
+    threadgroup float *scores = scratch + 256u;
+    threadgroup float *lora_sum = scores + args.n_selected;
+    glm_attention_indexed_decode_impl<true>(args, q, qk_low, kv_lora_cache,
+                                            k_rope_cache, value_weight,
+                                            selected, heads, red, scores,
+                                            lora_sum, head, tid, ntg_u.x);
+}
+
+kernel void kernel_glm_attention_indexed_decode_global_scores(
+        constant ds4_metal_args_glm_attention_indexed_decode & args,
+        device const char *q,
+        device const char *qk_low,
+        device const char *kv_lora_cache,
+        device const char *k_rope_cache,
+        device const char *value_weight,
+        device const uint32_t *selected,
+        device char *heads,
+        device float *global_scores [[buffer(8)]],
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    const uint head = tgpig.x;
+    if (head >= args.n_head || args.n_selected == 0u) return;
+    threadgroup float *red = scratch;
+    device float *scores = global_scores + (uint64_t)head * args.n_selected;
+    threadgroup float *lora_sum = scratch + 256u;
+    glm_attention_indexed_decode_impl<false>(args, q, qk_low, kv_lora_cache,
+                                             k_rope_cache, value_weight,
+                                             selected, heads, red, scores,
+                                             lora_sum, head, tid, ntg_u.x);
 }
 
 kernel void kernel_glm_attention_indexed_batch(

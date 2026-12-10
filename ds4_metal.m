@@ -606,6 +606,7 @@ static id<MTLComputePipelineState> g_glm_value_project_q8_0_pipeline;
 static id<MTLComputePipelineState> g_glm_value_project_q8_0_batch_heads_pipeline;
 static id<MTLComputePipelineState> g_glm_value_project_q8_0_batch_heads_mma_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_pipeline;
+static id<MTLComputePipelineState> g_glm_attention_indexed_decode_global_scores_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_partial_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_partial_valid_fullheads_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce_pipeline;
@@ -719,6 +720,8 @@ static id<MTLBuffer> g_flash_attn_ring_buffer;
 static id<MTLBuffer> g_flash_attn_kv_buffer;
 static id<MTLBuffer> g_glm_indexed_rope_buffer;
 static NSUInteger g_glm_indexed_rope_bytes;
+static id<MTLBuffer> g_glm_indexed_decode_scores_buffer;
+static NSUInteger g_glm_indexed_decode_scores_bytes;
 static id<MTLBuffer> g_glm_flash_attn_mask_buffer;
 static id<MTLBuffer> g_compressor_pool_kv_buffer;
 static id<MTLBuffer> g_compressor_pool_score_buffer;
@@ -9156,6 +9159,8 @@ int ds4_gpu_init(void) {
             ds4_gpu_get_pipeline("kernel_glm_value_project_q8_0_batch_heads_mma");
         g_glm_attention_indexed_decode_pipeline =
             ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode");
+        g_glm_attention_indexed_decode_global_scores_pipeline =
+            ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode_global_scores");
         g_glm_attention_indexed_decode_split_group8_partial_pipeline =
             ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode_split_group8_partial");
         g_glm_attention_indexed_decode_split_group8_partial_valid_fullheads_pipeline =
@@ -9270,6 +9275,7 @@ int ds4_gpu_init(void) {
             !g_glm_value_project_q8_0_batch_heads_pipeline ||
             !g_glm_value_project_q8_0_batch_heads_mma_pipeline ||
             !g_glm_attention_indexed_decode_pipeline ||
+            !g_glm_attention_indexed_decode_global_scores_pipeline ||
             !g_glm_attention_indexed_decode_split_group8_partial_pipeline ||
             !g_glm_attention_indexed_decode_split_group8_partial_valid_fullheads_pipeline ||
             !g_glm_attention_indexed_decode_split_group8_reduce_pipeline ||
@@ -12184,6 +12190,7 @@ void ds4_gpu_cleanup(void) {
         g_glm_value_project_q8_0_batch_heads_pipeline = nil;
         g_glm_value_project_q8_0_batch_heads_mma_pipeline = nil;
         g_glm_attention_indexed_decode_pipeline = nil;
+        g_glm_attention_indexed_decode_global_scores_pipeline = nil;
         g_glm_attention_indexed_decode_split_group8_partial_pipeline = nil;
         g_glm_attention_indexed_decode_split_group8_partial_valid_fullheads_pipeline = nil;
         g_glm_attention_indexed_decode_split_group8_reduce_pipeline = nil;
@@ -12229,6 +12236,8 @@ void ds4_gpu_cleanup(void) {
         g_flash_attn_kv_buffer = nil;
         g_glm_indexed_rope_buffer = nil;
         g_glm_indexed_rope_bytes = 0;
+        g_glm_indexed_decode_scores_buffer = nil;
+        g_glm_indexed_decode_scores_bytes = 0;
         g_glm_flash_attn_mask_buffer = nil;
         g_compressor_pool_kv_buffer = nil;
         g_compressor_pool_score_buffer = nil;
@@ -38705,9 +38714,58 @@ int ds4_gpu_glm_attention_indexed_decode_typed_tensor(
                                       &value_inner);
         if (!valuebuf) return 0;
 
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_hot_pipeline(g_glm_attention_indexed_decode_pipeline,
-                                 "kernel_glm_attention_indexed_decode");
+        const uint64_t max_tg_bytes = (uint64_t)[g_device maxThreadgroupMemoryLength];
+        const uint64_t shared_tg_raw =
+            (256ull + (uint64_t)n_selected + (uint64_t)kv_lora_dim) * sizeof(float);
+        const uint64_t shared_tg_bytes = (shared_tg_raw + 15ull) & ~15ull;
+        const uint64_t global_tg_raw =
+            (256ull + (uint64_t)kv_lora_dim) * sizeof(float);
+        const uint64_t global_tg_bytes = (global_tg_raw + 15ull) & ~15ull;
+        const bool force_global =
+            getenv("DS4_METAL_FORCE_GLM_DECODE_GLOBAL_SCORES") != NULL;
+        const bool use_shared_scores =
+            !force_global && shared_tg_bytes <= max_tg_bytes;
+
+        id<MTLBuffer> scoresbuf = nil;
+        NSUInteger tg_bytes = 0;
+        id<MTLComputePipelineState> pipeline = nil;
+        if (use_shared_scores) {
+            pipeline = ds4_gpu_hot_pipeline(
+                g_glm_attention_indexed_decode_pipeline,
+                "kernel_glm_attention_indexed_decode");
+            tg_bytes = (NSUInteger)shared_tg_bytes;
+        } else {
+            if (global_tg_bytes > max_tg_bytes) {
+                fprintf(stderr,
+                        "ds4: Metal GLM indexed attention threadgroup scratch %llu exceeds device limit %llu\n",
+                        (unsigned long long)global_tg_bytes,
+                        (unsigned long long)max_tg_bytes);
+                return 0;
+            }
+            const uint64_t score_elems = (uint64_t)n_head * (uint64_t)n_selected;
+            if (score_elems > (uint64_t)NSUIntegerMax / sizeof(float)) {
+                fprintf(stderr, "ds4: Metal GLM indexed attention global scores size overflow\n");
+                return 0;
+            }
+            const NSUInteger score_bytes = (NSUInteger)(score_elems * sizeof(float));
+            if (g_glm_indexed_decode_scores_buffer &&
+                g_glm_indexed_decode_scores_bytes < score_bytes) {
+                [g_transient_buffers addObject:g_glm_indexed_decode_scores_buffer];
+                g_glm_indexed_decode_scores_buffer = nil;
+                g_glm_indexed_decode_scores_bytes = 0;
+            }
+            if (!ds4_gpu_ensure_scratch_buffer(&g_glm_indexed_decode_scores_buffer,
+                                               &g_glm_indexed_decode_scores_bytes,
+                                               score_bytes,
+                                               "glm-indexed-decode-scores")) {
+                return 0;
+            }
+            scoresbuf = g_glm_indexed_decode_scores_buffer;
+            pipeline = ds4_gpu_hot_pipeline(
+                g_glm_attention_indexed_decode_global_scores_pipeline,
+                "kernel_glm_attention_indexed_decode_global_scores");
+            tg_bytes = (NSUInteger)global_tg_bytes;
+        }
         if (!pipeline) return 0;
 
         int owned = 0;
@@ -38744,10 +38802,10 @@ int ds4_gpu_glm_attention_indexed_decode_typed_tensor(
         [enc setBuffer:valuebuf offset:(NSUInteger)value_inner atIndex:5];
         [enc setBuffer:selectedbuf offset:ds4_gpu_tensor_offset(selected) atIndex:6];
         [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:7];
-        const NSUInteger scratch_floats =
-            256u + (NSUInteger)n_selected + (NSUInteger)kv_lora_dim;
-        [enc setThreadgroupMemoryLength:ds4_gpu_align_up_ns(
-                scratch_floats * sizeof(float), 16u) atIndex:0];
+        if (!use_shared_scores) {
+            [enc setBuffer:scoresbuf offset:0 atIndex:8];
+        }
+        [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_head, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);

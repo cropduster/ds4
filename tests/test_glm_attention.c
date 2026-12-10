@@ -403,6 +403,125 @@ static void pooled_decode_cases(void) {
 #endif
 }
 
+#ifdef __APPLE__
+/* Decode attention over large selected windows (issue #1336):
+ * GLM-5.3 MTP draft attends to every retained position from glm_mtp_min_pos,
+ * so n_selected grows past the 32 KiB Apple Silicon threadgroup memory limit
+ * (7,424 rows at kv_lora_dim=512) and past the 64 KiB physical SRAM boundary
+ * (15,616 rows). Checks double-precision softmax reference, run-to-run
+ * determinism, RoPE + non-RoPE paths, and bitwise shared-vs-global parity. */
+static void large_decode_window_cases(const unsigned char *model, size_t model_bytes) {
+    enum { D = 512, H = 8, V = 4, R = 64, NOPE = 32, CAP = 65536 };
+    static const uint32_t counts[] = {
+        511, 512, 2051, 7424, 7425, 12032, 12033, 15616, 15617, 16384, 65536
+    };
+    float *kv = malloc((size_t)CAP * D * sizeof(float));
+    float *rope = malloc((size_t)CAP * R * sizeof(float));
+    float *low = malloc((size_t)H * D * sizeof(float));
+    float *q = malloc((size_t)H * (NOPE + R) * sizeof(float));
+    int32_t *ids = malloc((size_t)CAP * sizeof(int32_t));
+    double *scores = malloc((size_t)CAP * sizeof(double));
+    float out[H * V], repeat[H * V], global_out[H * V];
+    check(kv && rope && low && q && ids && scores, "window host allocation");
+    for (size_t i = 0; i < (size_t)CAP * D; i++)
+        kv[i] = ((int)((i % D) * 13 + (i / D) * 7) % 61 - 30) * 0.00390625f;
+    for (size_t i = 0; i < (size_t)CAP * R; i++)
+        rope[i] = ((int)((i % R) * 5 + (i / R) * 11) % 31 - 15) * 0.0078125f;
+    for (int i = 0; i < H * D; i++)
+        low[i] = ((i % D) * 3 + (i / D) * 5) % 17 * 0.015625f - 0.125f;
+    for (int i = 0; i < H * (NOPE + R); i++)
+        q[i] = ((i % (NOPE + R)) * 7 + (i / (NOPE + R)) * 3) % 19 * 0.015625f - 0.125f;
+    ds4_gpu_tensor *qg = upload(q, (size_t)H * (NOPE + R) * sizeof(float));
+    ds4_gpu_tensor *lg = upload(low, (size_t)H * D * sizeof(float));
+    ds4_gpu_tensor *ig = ds4_gpu_tensor_alloc((size_t)CAP * sizeof(int32_t));
+    ds4_gpu_tensor *og = ds4_gpu_tensor_alloc(sizeof(out));
+    check(ig && og, "window tensor allocation");
+    for (int f16 = 0; f16 < 2; f16++) {
+        ds4_gpu_tensor *cache = upload_cache(kv, (size_t)CAP * D, f16);
+        ds4_gpu_tensor *rg = upload_cache(rope, (size_t)CAP * R, f16);
+        for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+            const uint32_t count = counts[c];
+            const uint32_t use_rope = (count == 7424 || count == 7425 || count == 16384) ? R : 0;
+            for (uint32_t i = 0; i < count; i++)
+                ids[i] = (int32_t)((i * 2654435761u) % CAP);
+            ids[count / 3] = (int32_t)CAP;
+            ids[count / 2] = -1;
+            check(ds4_gpu_tensor_write(ig, 0, ids, count * sizeof(int32_t)), "window ids");
+            for (int run = 0; run < 3; run++) {
+                check(ds4_gpu_glm_attention_indexed_decode_typed_tensor(
+                      og, qg, lg, cache, rg, model, model_bytes, 4096, 8,
+                      ig, count, CAP, f16, H, D, NOPE, use_rope, V, 4096,
+                      10000, 1, 0, 1, 32, 1) && ds4_gpu_synchronize(),
+                      "window decode attention");
+                check(ds4_gpu_tensor_read(og, 0, run ? repeat : out, sizeof(out)),
+                      "window decode read");
+                if (run) check(memcmp(out, repeat, sizeof(out)) == 0,
+                               "window decode determinism");
+            }
+            if (count == 2051 || count == 7424) {
+                setenv("DS4_METAL_FORCE_GLM_DECODE_GLOBAL_SCORES", "1", 1);
+                check(ds4_gpu_glm_attention_indexed_decode_typed_tensor(
+                      og, qg, lg, cache, rg, model, model_bytes, 4096, 8,
+                      ig, count, CAP, f16, H, D, NOPE, use_rope, V, 4096,
+                      10000, 1, 0, 1, 32, 1) && ds4_gpu_synchronize(),
+                      "window decode forced global");
+                unsetenv("DS4_METAL_FORCE_GLM_DECODE_GLOBAL_SCORES");
+                check(ds4_gpu_tensor_read(og, 0, global_out, sizeof(global_out)),
+                      "window decode forced global read");
+                check(memcmp(out, global_out, sizeof(out)) == 0,
+                      "shared vs global scores bitwise parity");
+            }
+            for (int h = 0; h < H; h++) {
+                double max_s = -INFINITY, sum = 0, value = 0;
+                const double scale = 1.0 / sqrt((double)(NOPE + use_rope));
+                for (uint32_t i = 0; i < count; i++) {
+                    const uint32_t row = (uint32_t)ids[i];
+                    scores[i] = -INFINITY;
+                    if (row >= CAP) continue;
+                    double dot = 0;
+                    for (int d = 0; d < D; d++)
+                        dot += (double)low[h * D + d] * kv[(size_t)row * D + d];
+                    for (uint32_t r = 0; r < use_rope; r += 2) {
+                        const double theta = (double)row * pow(10000.0, -(double)r / (double)use_rope);
+                        const double x = rope[(size_t)row * R + r];
+                        const double y = rope[(size_t)row * R + r + 1];
+                        const size_t qi = (size_t)h * (NOPE + use_rope) + NOPE + r;
+                        dot += q[qi] * (x * cos(theta) - y * sin(theta)) +
+                               q[qi + 1] * (x * sin(theta) + y * cos(theta));
+                    }
+                    scores[i] = dot * scale;
+                    if (scores[i] > max_s) max_s = scores[i];
+                }
+                for (uint32_t i = 0; i < count; i++) {
+                    const uint32_t row = (uint32_t)ids[i];
+                    if (row >= CAP) continue;
+                    const double w = exp(scores[i] - max_s);
+                    double row_sum = 0;
+                    for (int d = 0; d < D; d++) row_sum += kv[(size_t)row * D + d];
+                    sum += w;
+                    value += w * row_sum;
+                }
+                for (int v = 0; v < V; v++) {
+                    const float got = out[h * V + v];
+                    const double expected = value / sum;
+                    if (!isfinite(got) || fabs(got - expected) > 0.005) {
+                        fprintf(stderr, "large decode window count=%u f16=%d rope=%u head=%d: "
+                                "%.9g != %.9g\n", count, f16, use_rope, h, got, expected);
+                        exit(1);
+                    }
+                }
+            }
+            printf("large decode window count=%u f16=%d rope=%u: PASS\n", count, f16, use_rope);
+        }
+        ds4_gpu_tensor_free(rg);
+        ds4_gpu_tensor_free(cache);
+    }
+    ds4_gpu_tensor_free(og); ds4_gpu_tensor_free(ig);
+    ds4_gpu_tensor_free(lg); ds4_gpu_tensor_free(qg);
+    free(scores); free(ids); free(q); free(low); free(rope); free(kv);
+}
+#endif
+
 static void reduction_cases(void) {
     enum { D = 512, N = 128, T = 3, C = 521, H = 8, V = 4, R = 64, MODEL_BYTES = 65536 };
     unsigned char *model = mmap(NULL, MODEL_BYTES, PROT_READ | PROT_WRITE,
@@ -533,6 +652,9 @@ static void reduction_cases(void) {
     ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(pm); ds4_gpu_tensor_free(pl);
     ds4_gpu_tensor_free(ig); ds4_gpu_tensor_free(lg); ds4_gpu_tensor_free(qg);
     ds4_gpu_tensor_free(rg); ds4_gpu_tensor_free(kg); free(kv);
+#endif
+#ifdef __APPLE__
+    large_decode_window_cases(model, MODEL_BYTES);
 #endif
     ds4_gpu_cleanup();
     munmap(model, MODEL_BYTES);
