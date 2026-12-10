@@ -10266,6 +10266,7 @@ struct server {
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
     int loop_guard;
+    ds4_sampling_options default_sampling;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -15623,6 +15624,32 @@ static bool send_models(server *s, int fd) {
     return ok;
 }
 
+static void server_apply_sampling_defaults(const server *s,
+                                           ds4_sampling_options *o) {
+    if (!s || !o) return;
+    const ds4_sampling_options *d = &s->default_sampling;
+    if (d->temperature_set && !o->temperature_set) {
+        o->temperature = d->temperature;
+        o->temperature_set = true;
+    }
+    if (d->top_p_set && !o->top_p_set) {
+        o->top_p = d->top_p;
+        o->top_p_set = true;
+    }
+    if (d->top_k_set && !o->top_k_set) {
+        o->top_k = d->top_k;
+        o->top_k_set = true;
+    }
+    if (d->min_p_set && !o->min_p_set) {
+        o->min_p = d->min_p;
+        o->min_p_set = true;
+    }
+    if (d->presence_penalty_set && !o->presence_penalty_set) {
+        o->presence_penalty = d->presence_penalty;
+        o->presence_penalty_set = true;
+    }
+}
+
 static void client_done(server *s) {
     pthread_mutex_lock(&s->mu);
     if (s->clients > 0) s->clients--;
@@ -15787,6 +15814,7 @@ static void *client_main(void *arg) {
         http_error(fd, s->enable_cors, 400, err);
         goto done;
     }
+    server_apply_sampling_defaults(s, &req.sampling);
     if (!req.model_from_request) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
@@ -15886,6 +15914,7 @@ typedef struct {
     int batched_sessions;
     int mixed_prefill_quantum;
     int loop_guard;
+    ds4_sampling_options default_sampling;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -16125,6 +16154,21 @@ static server_config parse_options(int argc, char **argv) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--loop-guard")) {
             c.loop_guard = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--default-temp")) {
+            c.default_sampling.temperature = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.default_sampling.temperature_set = true;
+        } else if (!strcmp(arg, "--default-top-p")) {
+            c.default_sampling.top_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.default_sampling.top_p_set = true;
+        } else if (!strcmp(arg, "--default-top-k")) {
+            c.default_sampling.top_k = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+            c.default_sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--default-min-p")) {
+            c.default_sampling.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.default_sampling.min_p_set = true;
+        } else if (!strcmp(arg, "--default-presence-penalty")) {
+            c.default_sampling.presence_penalty = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.default_sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
@@ -16411,6 +16455,23 @@ int main(int argc, char **argv) {
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
     s.loop_guard = cfg.loop_guard;
+    s.default_sampling = cfg.default_sampling;
+    if (s.default_sampling.temperature_set || s.default_sampling.top_p_set ||
+        s.default_sampling.top_k_set || s.default_sampling.min_p_set ||
+        s.default_sampling.presence_penalty_set) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: sampling defaults temp=%.3f%s top_p=%.3f%s top_k=%d%s min_p=%.3f%s presence_penalty=%.3f%s",
+                   s.default_sampling.temperature_set ? s.default_sampling.temperature : DS4_DEFAULT_TEMPERATURE,
+                   s.default_sampling.temperature_set ? "" : "(default)",
+                   s.default_sampling.top_p_set ? s.default_sampling.top_p : DS4_DEFAULT_TOP_P,
+                   s.default_sampling.top_p_set ? "" : "(default)",
+                   s.default_sampling.top_k_set ? s.default_sampling.top_k : 0,
+                   s.default_sampling.top_k_set ? "" : "(default)",
+                   s.default_sampling.min_p_set ? s.default_sampling.min_p : DS4_DEFAULT_MIN_P,
+                   s.default_sampling.min_p_set ? "" : "(default)",
+                   s.default_sampling.presence_penalty_set ? s.default_sampling.presence_penalty : 0.0f,
+                   s.default_sampling.presence_penalty_set ? "" : "(default)");
+    }
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -23985,6 +24046,56 @@ static void test_deepseek41_live_result_order(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_server_sampling_defaults_parse_and_apply(void) {
+    char *argv[] = {
+        "ds4-server",
+        "--default-temp", "0.6",
+        "--default-top-p", "0.90",
+        "--default-top-k", "40",
+        "--default-min-p", "0.05",
+        "--default-presence-penalty", "0.1"
+    };
+    server_config cfg = parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv);
+    TEST_ASSERT(cfg.default_sampling.temperature_set);
+    TEST_ASSERT(fabsf(cfg.default_sampling.temperature - 0.6f) < 1e-6f);
+    TEST_ASSERT(cfg.default_sampling.top_p_set);
+    TEST_ASSERT(fabsf(cfg.default_sampling.top_p - 0.90f) < 1e-6f);
+    TEST_ASSERT(cfg.default_sampling.top_k_set);
+    TEST_ASSERT(cfg.default_sampling.top_k == 40);
+    TEST_ASSERT(cfg.default_sampling.min_p_set);
+    TEST_ASSERT(fabsf(cfg.default_sampling.min_p - 0.05f) < 1e-6f);
+    TEST_ASSERT(cfg.default_sampling.presence_penalty_set);
+    TEST_ASSERT(fabsf(cfg.default_sampling.presence_penalty - 0.1f) < 1e-6f);
+
+    server s = {0};
+    s.default_sampling = cfg.default_sampling;
+
+    /* Request without explicit sampling fields inherits all server defaults. */
+    request r1;
+    request_init(&r1, REQ_CHAT, 128);
+    server_apply_sampling_defaults(&s, &r1.sampling);
+    TEST_ASSERT(fabsf(r1.sampling.temperature - 0.6f) < 1e-6f);
+    TEST_ASSERT(fabsf(r1.sampling.top_p - 0.90f) < 1e-6f);
+    TEST_ASSERT(r1.sampling.top_k == 40);
+    TEST_ASSERT(fabsf(r1.sampling.min_p - 0.05f) < 1e-6f);
+    TEST_ASSERT(fabsf(r1.sampling.presence_penalty - 0.1f) < 1e-6f);
+    request_free(&r1);
+
+    /* Explicit request fields win over server defaults. */
+    request r2;
+    request_init(&r2, REQ_CHAT, 128);
+    r2.sampling.temperature = 0.0f;
+    r2.sampling.temperature_set = true;
+    r2.sampling.top_k = 0;
+    r2.sampling.top_k_set = true;
+    server_apply_sampling_defaults(&s, &r2.sampling);
+    TEST_ASSERT(fabsf(r2.sampling.temperature - 0.0f) < 1e-6f);
+    TEST_ASSERT(r2.sampling.top_k == 0);
+    TEST_ASSERT(fabsf(r2.sampling.top_p - 0.90f) < 1e-6f);
+    TEST_ASSERT(fabsf(r2.sampling.presence_penalty - 0.1f) < 1e-6f);
+    request_free(&r2);
+}
+
 static void ds4_server_unit_tests_run(void) {
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
@@ -24171,6 +24282,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_protects_checkpoint_about_to_load();
     test_kv_cache_eviction_protects_after_earlier_victims();
     test_kv_cache_eviction_keeps_protected_checkpoint_when_full();
+    test_server_sampling_defaults_parse_and_apply();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

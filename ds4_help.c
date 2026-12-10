@@ -352,6 +352,11 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--port N", "Bind port. Default: 8000");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--loop-guard N", "Steer a reply out of a repetition loop (last N tokens an exact cycle of period <= 8): first mask the cycle's tokens for 64 samples; on a repeat inside thinking, close the thinking so the model answers; in answer text, stop after 4 nudges. 0 (default) disables.");
+    opt(fp, c, "--default-temp F", "Default sampling temperature when omitted by clients.");
+    opt(fp, c, "--default-top-p F", "Default nucleus sampling top_p when omitted by clients.");
+    opt(fp, c, "--default-top-k N", "Default top_k when omitted by clients (0 disables).");
+    opt(fp, c, "--default-min-p F", "Default min_p when omitted by clients.");
+    opt(fp, c, "--default-presence-penalty F", "Default presence_penalty (-2 to 2) when omitted by clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
     opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
