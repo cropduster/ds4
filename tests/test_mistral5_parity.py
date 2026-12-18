@@ -765,8 +765,8 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
 
         chunks = ("8", "3", "1") if quant == "f32" else ("8", "1")
         if label == "m5_metal_f32_logit_dsa":
-            # The first chunk ends exactly at top_k. The second needs its cached keys.
-            chunks += ("4",)
+            # Cache the whole dense prefix, then select from it on the first sparse row.
+            chunks += (str(m5c.mini_config(with_dsa=True)["dsa_top_k"]),)
         # The 256-column MXFP4 up kernel rounds activations to Q8 on CUDA.
         # Test both production MMQ and the unrounded FP32 path against CPU.
         mixed_cuda = gpu_flag == "--cuda" and exp_quant == "mxfp4-q2_k"
