@@ -67768,6 +67768,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+
 static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
 static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
