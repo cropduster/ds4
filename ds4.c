@@ -68501,7 +68501,6 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         g->pos = rows;
         g->mtp_pos = 0;
         g->mtp_h_rows = 0;
-        s->m5_argmax_valid = false;
     }
 #endif
     st->mtp_pos = 0;
