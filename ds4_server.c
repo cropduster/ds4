@@ -1025,6 +1025,9 @@ static ds4_think_mode think_mode_from_enabled(bool enabled, ds4_think_mode effor
     return effort;
 }
 
+/* --default-reasoning-effort: applies when a request names no effort. */
+static ds4_think_mode g_default_reasoning_effort = DS4_THINK_HIGH;
+
 static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
     if (!s) return false;
     if (!strcmp(s, "max") || (ds4_engine_is_qwen4_35b(NULL) && !strcmp(s, "xhigh"))) {
@@ -4296,7 +4299,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = g_default_reasoning_effort;
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
 
@@ -4463,7 +4466,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = g_default_reasoning_effort;
     chat_msgs msgs = {0};
     char *system = NULL;
     char *tool_schemas = NULL;
@@ -5429,7 +5432,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = g_default_reasoning_effort;
     chat_msgs msgs = {0};
     buf loaded_tool_schemas = {0};
     char *instructions = NULL;
@@ -5716,7 +5719,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     char *prompt = NULL;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = g_default_reasoning_effort;
 
     json_ws(&p);
     if (*p != '{') goto bad;
@@ -16154,6 +16157,13 @@ static server_config parse_options(int argc, char **argv) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--loop-guard")) {
             c.loop_guard = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--default-reasoning-effort")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!parse_reasoning_effort_name(v, &g_default_reasoning_effort)) {
+                fprintf(stderr, "ds4-server: invalid value for %s: %s\n", arg, v);
+                exit(2);
+            }
+            fprintf(stderr, "ds4-server: default reasoning effort %s\n", v);
         } else if (!strcmp(arg, "--default-temp")) {
             c.default_sampling.temperature = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
             c.default_sampling.temperature_set = true;
