@@ -359,6 +359,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--loop-guard N", "Steer a reply out of a repetition loop (last N tokens an exact cycle of period <= 8): first mask the cycle's tokens for 64 samples; on a repeat inside thinking, close the thinking so the model answers; in answer text, stop after 4 nudges. 0 (default) disables.");
     opt(fp, c, "--default-temp F", "Default sampling temperature when omitted by clients.");
     opt(fp, c, "--default-top-p F", "Default nucleus sampling top_p when omitted by clients.");
+    opt(fp, c, "--default-reasoning-effort NAME", "Default reasoning effort (low/high/max) when omitted by clients.");
     opt(fp, c, "--default-top-k N", "Default top_k when omitted by clients (0 disables).");
     opt(fp, c, "--default-min-p F", "Default min_p when omitted by clients.");
     opt(fp, c, "--default-presence-penalty F", "Default presence_penalty (-2 to 2) when omitted by clients.");
