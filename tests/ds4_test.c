@@ -5042,11 +5042,11 @@ static void test_metal_m5_split_attention_exact(void) {
             for (uint32_t i = 0; i < rows * (H + 1) * D; i++)
                 query[i] = ((int)((i * 17u) % 241) - 120) / 128.f;
             TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(ref, scratch, q, k, v, sel,
-                                                        rows, pos, H + 1, 1, D, K));
+                                                        rows, pos, H + 1, 1, D, K, false));
             TEST_ASSERT(ds4_gpu_synchronize());
             if (rows == 2) memmove(query + H * D, query + (H + 1) * D, row_bytes);
             TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scratch, q, k, v, sel,
-                                                        rows, pos, H, 1, D, K));
+                                                        rows, pos, H, 1, D, K, false));
             TEST_ASSERT(ds4_gpu_synchronize());
             const float *want = ds4_gpu_tensor_contents(ref), *got = ds4_gpu_tensor_contents(out);
             for (uint32_t r = 0; r < rows; r++)
@@ -5623,7 +5623,7 @@ static void test_metal_m5_dsa_exact(void) {
                 for (uint32_t d = 0; d < ID; d++)
                     k[(uint64_t)j * ID + d] = p < PATTERNS / 2 ? 0.0f : (float)((p * 31u + d * 17u) % 5u) - 2.0f;
             }
-            TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, pos0, IH, ID, K));
+            TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, pos0, IH, ID, K, false));
             TEST_ASSERT(ds4_gpu_synchronize());
             const float *got_score = ds4_gpu_tensor_contents(scores);
             const int32_t *got = ds4_gpu_tensor_contents(sel);
@@ -5693,7 +5693,7 @@ static void test_metal_m5_dsa_cutoff(void) {
         memset(k, 0, WIDTH * ID * sizeof(float));
         for (uint32_t t = 0; t < T; t++) q[t * IH * ID] = w[t * IH] = 1.0f;
         for (uint32_t j = START; j < WIDTH; j++) k[j * ID] = 0x1p23f + (float)((j - START) / 4);
-        TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, WIDTH - T, IH, ID, K));
+        TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, WIDTH - T, IH, ID, K, false));
         TEST_ASSERT(ds4_gpu_synchronize());
         const int32_t *got = ds4_gpu_tensor_contents(sel);
         for (uint32_t t = 0; t < T; t++) {
