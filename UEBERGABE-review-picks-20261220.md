@@ -1,0 +1,83 @@
+# Übergabe: ds4-clean Mistral-5-Pick-Stapel — Review-Auftrag
+
+**Datum:** 20.12.2026 · **Repo:** `~/ai-workspace/localAI/ds4-clean` (Branch `main`, Fork `cropduster/ds4` = `5acf2a3`, gepusht)
+**Zweck:** Code-Review eines externen LLM über 34 Pick-Commits, davon 5 mit handaufgelösten Konflikten und 5 vom Reviewer zu prüfenden **eigenen Ergänzungen** des Agenten.
+
+## 1. Betrieblicher Kontext (Bestimmungsgröße aller Picks)
+
+Mac Studio M4 Max, 128 GB unified memory, **Metal-only** (CUDA/ROCm-Pfade inert). Produktivprofil `m5f-flash`: Mistral 5 Flash 422B **Q2_K-Experten**, `--ssd-streaming` (~11.000 Expert-Slots), `--ctx 262144`, `--mtp`, TOOLS, Vision-Encoder in der GGUF, Disk-KV `~/.ds4/server-kv-m5f`. Agent-Traffic streamt über LiteLLM. Bekannter Vorfall: Metal-Hang 19.12. beim Decoding nach speculative boundary rewind (`server_generation_rewind → ds4_session_sync → m5_graph_forward_tokens`).
+
+## 2. Was gelandet ist
+
+Basis: `bea31e5` = Merge antirez/main `dd23541` (4 Upstream-Commits, verifiziert: `make -q` 0, Parity ALL PASSED, `ds4_kvstore` vom Merge nicht berührt). Backup-Branchen: `backup-pre-upstream-20261220-*` (vor Merge), **`backup-pre-picks-20261220-103427` = `bea31e5`** (vor Picks). Rollback der Picks: `git reset --hard backup-pre-picks-20261220-103427` + Binaries aus `ds4-server.bak-vor-upstream-*`-Konvention neu bauen.
+
+16 Upstream-PRs (antirez/ds4), 34 Commits (`git log backup-pre-picks-20261220-103427..HEAD`), alle mit `-x`-Provenienz oder PR-Nummer im Commit-Body:
+
+| PR | Zweck | Landing |
+|---|---|---|
+| #1432 | MTP: drafted stop token nicht im Spec-Zyklus (verhindert Full-Re-Prefill-Rewind — Klasse des 19.12.-Hängers) | sauber |
+| #1437 | Streamed Chat: Retry invaliden Tool-Calls (Agent-Stream brach bisher mitten in der Aufgabe) | sauber |
+| #1429 | Continued-Disk-Checkpoints nach Prefill/Cancel restaurieren (3 Commits) | sauber |
+| #1446 | Bilder bleiben bei angehängtem Tool-Fehler erhalten | sauber |
+| #1439 | Clamped-ReLU-Sättigung/Router-Bias-Inf im Griff | sauber |
+| #1440 | BF16-Tiled-Matmul-Aktivierungen in F32 (Ursache der Vision-`<unk>`-Läufe) | sauber |
+| #1469 | NEON-Vollvokab-Sampling bei top_k≤0 (Server-Default) | sauber |
+| #1468 | Index-Queries überspringen, wenn ganzes Prefix dicht in dsa_top_k passt | sauber |
+| #1435 | Schnellere Prefill-Kernels, bit-identisch (3 Commits) | sauber |
+| #1453 | K/V-Read-Sharing über Kopfpaare im Split-Decode | 1 von 3 Commits; Commits 2+3 heben sich per PR-Eigendesign auf (Diff Commit1→PR-Tip = leer) |
+| #1464 | Vision-K/V-Sharing über 4 Metal-Queries | sauber |
+| #1426 | SSD-Decode: Router-Overlap + Concurrent Sections + Snapshot-Sizing (4 Commits) | **Handmerge** (Konflikt mit #1468/#1453) |
+| #1443 | **F16-Attention-Caches auf Metal als Default** (4 Commits) | **Handmerge** (9 Hunks, 5 Dateien) |
+| #1444 | DSA Long-Context: ROWS4/8-Kernel + Split-Top-k HIST/PICK/COUNT/WRITE + MM128 (5 Commits) | **Handmerge** (2 Konflikte) |
+| #1457 | SSD-Pair-Prefill, env `DS4_M5_SSD_PAIR=1` opt-in (4 Commits) | **Handmerge** (2 Konflikte) |
+| #1471 | KV-Checkpoints nur noch 1× schreiben (Cache-Dir-Tmp statt /tmp-Doppelwrite) | **Handmerge** (Konflikt mit lokalen kvstore-Picks) |
+
+## 3. Eigene Ergänzungen des Agenten — Haupt-Review-Fokus
+
+Diese Änderungen sind NICHT Upstream-Code; ohne sie wäre der Stapel auf DIESER Konfiguration falsch:
+
+1. **`kernel_m5_dsa_scores_rows<uint IH, typename T>`** (`metal/mistral5.metal` + Dispatch in `ds4_metal.m` + Enum/Namensliste `*_ROWS4_F16/*_ROWS8_F16`): #1444 schrieb den Kernel hart auf `float`-Keys; #1443 macht F16-Keys aber zum Metal-Default → ohne Templatierung läge der Decode-Pfad auf Halbdaten als Float (stille Korruption). Review: Instanziierungen ↔ `m5_kernel_names`-Reihenfolge ↔ Enum-Reihenfolge (indexiert!), `float(key[...])`-Konversion.
+2. **`kernel_m5_dsa_scores_mm<uint Q, typename T>`** (ebenda): zwei PRs templatisierten denselben Kernel unterschiedlich (`<T>` vs `<Q>`); vereinigt auf `<Q,T>`, 4 explizite Instanziierungen, `M5_CACHE_KERNEL(kernel_m5_dsa_scores_mm)` aus der Makro-Liste entfernt (Makro kann nur 1-Param-Kernel). Dispatch wählt `wide × cache_f16` über 4 Enum-IDs.
+3. **Alignierungs-Guard in #1457** (`ds4.c`, Prefill-Schleife): Pair-Verdopplung `step = 2*cap` nur bei `to_boundary == cap` (alignierter Start), sonst Überschießen der Checkpoint-Grenze aus #1429. Kurzer Final-Chunk (`step = rem`) bleibt erlaubt (Prompt-Ende).
+4. **Barrier-Portierung in #1426→#1468-Conditional** (`ds4.c`): `if (cc_m) M5_CC_BARRIER();` in den dichten Skip-Zweig (nach idx_q-Layernorm, vor select_keys) hineinkopiert; doppeltes unbedingtes `idx_wi` entfernt.
+5. **`protect_text`-Portierung in #1471** (`ds4_kvstore.c`): lokaler Fix b4ee529 (Evict darf den vom nächsten Request geladenen Checkpoint nicht wegwerfen) auf UPs neuen Post-Write-Evict-Aufruf übertragen; Evict-Fehler ⇒ `ok=false` ⇒ `unlink(tmp)`, kein Rename. Review: Log-Pfad und Budget-Semantik nach Evict-nach-dem-Write (UP-Design) vs. Skip-vor-dem-Write (alter lokaler Entwurf) — jetzt: schreiben, dann evictieren, bei Schutztreffer Verwerfen.
+6. **`tests/ds4_test.c`**: 4 Call-Stellen aus #1444 um `cache_f16=false` ergänzt (Tests nutzen F32-Synthetic-Caches).
+
+## 4. Verifiziert (Gate-Belege)
+
+- `make -j10` fehlerfrei, `make -q` rc=0; `ds4-server`-md5 `2168d9312ce0e8afb09110055bb2e02d` ≠ Backup `49413aa…` (Build-Beleg).
+- `make test-mistral5`: **ALL MISTRAL 5 PARITY TESTS PASSED** — enthält die von #1443 mitgebrachten F16-Chunks (`8-f16/4-f16/1-f16`), SSD-Streaming, MTP-Speculative-Parity, Vision, Server-/Snapshot-Roundtrip, TP.
+- Server-Testbinary `-DDS4_SERVER_TEST`: **`ds4-server tests: ok`, rc=0** (Link über alle 13 Objekte inkl. `ds4_metal.m` mit `-fobjc-arc`; Rezept-Skript: `~/.hermes/profiles/studio/cache/scratch/build-server-tests-20261220.sh`).
+- Arbeitsbaum frei von Konfliktmarkern; 34 Pick-Commits + 1 Testfix-Commit.
+
+## 5. NICHT verifiziert (bewusst offen — Reviewer-Erwartung)
+
+1. **Kein Live-Test:** ds4 wurde nicht gestartet (oMLX belegt das RAM; Nutzer wechselt das Modell selbst). Damit entfallen: echte Inferenz, TTFT/Decode-Messung, A/B gegen Backup-Binary, KV-Checkpoint-Verhalten am großen Modell, Hängungs-Nachstellung (19.12.-Fall).
+2. **Alt-KV-Kompatibilität (F16):** `mistral5_payload_tensor_bytes` serialisiert weiterhin F32 (`sizeof(float)`), Save-Pfad läuft über CPU-State — nach Code-Lektur bleiben alte `~/.ds4/server-kv-m5f`-Checkpoints lesbar, **aber am großen Modell unbelegt**. Erster Start: Plan-Zeile und `kv cache hit`-Zeilen prüfen; bei Payload-Fehlern KV-Verzeichnis leeren (Verlust: Prefill-Zeit, keine Korruption).
+3. **`make test` (ds4_test-Ausführung):** nicht gefahren (braucht `ds4flash.gguf`-Symlink auf GLM-Modell, ~97 GB-Load → OOM-Risiko neben oMLX). Bekannte rote Baseline (42 Assertions) — Differenzprüfung steht aus.编译 des `ds4_test.o` ist grün.
+4. **GLM-5.3-/V4.1-Profile:** #1440 teilt sich den GLM53-BF16-Matmul-Kernel (auch GLM-Vision betroffen, laut PR positiv), #1426/#1443/#1444 sind Mistral-only. Regressionstests für GLM/V4.1 am Live-Modell stehen aus.
+5. **Env-Gate-Doku im Switcher:** `DS4_M5_CONCURRENT`/`DS4_M5_SSD_OVERLAP_ROUTER` sind Default-AN (nur `=0` schaltet ab), `DS4_M5_SSD_PAIR` Default-AUS (`=1` schaltet an), F16-Caches Default-AN auf Metal (`--quality` aus). Switcher exportiert nichts davon; Kill-Switch wäre bei Bedarf nachzurüsten (Bool-Env ist fail-closed im Switcher).
+
+## 6. Offene Punkte / Empfehlung
+
+1. ~~Server-Testbinary-Gate~~ — bestanden (20.12., `ds4-server tests: ok`).
+2. Beim nächsten vom Nutzer initiierten Start (`DwarfStar4-Mode-Switch.command m5f-flash` via Switcher, beendet oMLX): Plan-Zeile gegenrechnen (F16 sollte KV bei 262k von ~8,2 auf ~4,1 GiB senken → Plan-Summe sinkt entsprechend), `kv cache hit` auf Alt-Checkpoints prüfen, einen langen Tool-Turn + einen Bild-Turn fahren.
+3. A/B (Backup-Binary vs. neu, Decode-Rate + md5 über `content`+`reasoning_content`) nach dem ersten Produktivstart; danach erst über `DS4_M5_SSD_PAIR=1` entscheiden.
+4. Watchlist unbearbeitet (bewusst): #1431 (Tool-Prompt-v15, groß, invalidiert KV-Prefixe), #1434 (Greedy-Logits, Handmerge nötig), #1465 (M1-Max-basiert, großer Metal-Overlap), #1425 (V4.1-DSpark, betrifft `v41`-Profil), #1470 (nur `--quality`), #1472 (nur THINK_NONE), #1447/#1456 (nur resident → inert bei SSD-Streaming), #1454/#1428 (nur MXFP4 → inert bei Q2_K), #1473 (nur TP=2 → inert single-GPU).
+
+## 7. Review-Auftrag (konkret)
+
+- Diff-Sicht: `git diff backup-pre-picks-20261220-103427..HEAD` (34+1 Commits).
+- Schwerpunkt 1: die fünf eigenen Ergänzungen (Abschnitt 3) gegen die PR-Originale (`git log --format=%B` der `-x`-Commits nennt Upstream-SHAs; PR-Refs `pr1426 pr1443 pr1444 pr1457 pr1471` liegen im Repo).
+- Schwerpunkt 2: Enum↔Namenslisten-Konsistenz in `ds4_metal.m` (Indexierung ist still; ein Verrutsch tötet Kernel-Zuordnungen erst zur Laufzeit).
+- Schwerpunkt 3: `ds4_kvstore.c` — #1471-Flow (ein Write, Evict vor Rename) im Zusammenspiel mit den lokalen Picks `ce44dd4` (Skip ohne Checkpoint), `680e4f4` (längster Textprefix), `0e3af32` (continued frontiers), `b4ee529` (Schutz).
+
+## 8. Nachtrag 20.12.2026 — Live-Review fand einen Bug in der Kombination #1435 × #1443
+
+Beim Live-Test (`m5f-flash`): nach langem MTP-Decode NaN-Logits („no finite logits at
+position 2297"), Session danach dauerhaft vergiftet. Ursache: `kernel_m5_attn_quad`
+aus #1435 liest den F16-KV-Cache (#1443 Default) als float; der Quad-Dispatch
+(`n_tokens >= 32`) lief vor dem F16-fähigen Pair-Pfad. Behoben durch Templatisierung
+des Quad-Kernels (`_f16`-Instanz, Enum/Name/Dispatch). Details, Belege und
+Upstream-Status: `BUG-20261220-m5-attn-quad-f16.md`. Review-Kernpunkte aus Abschnitt 7
+waren ohne Befund; Plan-Zeile F16 bestätigt (KV 4,12 GiB, 97,55 GiB planned).
