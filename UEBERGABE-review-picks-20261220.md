@@ -81,3 +81,18 @@ aus #1435 liest den F16-KV-Cache (#1443 Default) als float; der Quad-Dispatch
 des Quad-Kernels (`_f16`-Instanz, Enum/Name/Dispatch). Details, Belege und
 Upstream-Status: `BUG-20261220-m5-attn-quad-f16.md`. Review-Kernpunkte aus Abschnitt 7
 waren ohne Befund; Plan-Zeile F16 bestätigt (KV 4,12 GiB, 97,55 GiB planned).
+
+
+## 9. Nachtrag 21.12.2026 — Zweite Pick-Welle (8 neue Commits auf main)
+
+Nach Upstream-Sichtung 21.12.2026 (siehe Issue #1474/PR #1475-Status: alle 16 Picks weiter offen, Fix nicht in main) aufgenommen, Endstand main = Fork = `869ff31`:
+
+| PR / Commit(s) | Was | Anpassung beim Pick | Wirkung (live, M4 Max) |
+|---|---|---|---|
+| #1453 `78b9adf` → `13ad5ca` | Split-Decode-Lookahead fuer den naechsten sel-Index (nur sparse, grid.z>1) | `tests/ds4_test.c`-Konflikt: top_k-Umbau mit `cache_f16=false`-Arg kombiniert | 20,06 vs 20,03 t/s (Rauschen), md5 identisch |
+| #1468 `1432568` → `39efdaa` | V- und Index-Key-Projektion auf Apple gepaart (`m5_mixer_input`) | `ds4.c`-Konflikt: `M5_CC_BARRIER` bleibt im `#ifndef __APPLE__`-Zweig | (im selben A/B-Arm wie #1453) |
+| #1433 `d3b21a5` → `0f466a3`, #1477 `661e6c7` → `76e0084` | Tool-Turn-Reuse bei fehlendem `reasoning_content` (visible-prefix) | Kompili-Fix: GLM-Callsite aus #1437 bekommt `&parsed_calls` | Prefill T2: 5 Tok/0,35 s statt 122 Tok/1,20 s (`cached=119`) |
+| #1466 `3175a9c` → `843c399` | DSA-Score-Buffer als View in der Expert-Activation-Region, groessere Score-Tiles | `ds4.c`-Konflikt: m5_cache_f16/M5_SSD_PAIR-Block behalten, `mistral5_context_memory_estimate(backend,...)` uebernommen | buffers 2,65→2,52 GiB (planned 97,55→97,43), TTFT 77,46 vs 78,02 s, md5 identisch |
+| #1438 `bdda887`+`45e10d6` → `f09e7fc`, `869ff31` | Decode: 3-Stream-Residual, 1024-Thread-Residual, dense keys-only Pfad | Handmerge: `g->cache_f16` im neuen keys-only-Layernorm; Apple-Dedupe (idx_ki-Pairing nur `#ifndef __APPLE__`, #1468 deckt Apple) | 20,65 vs 20,13 t/s (+2,6 %), md5 identisch |
+
+Gates: je Stufe `make -j10` + `make -q` rc=0, `make test-mistral5` ALL PASSED, `ds4_test --metal-kernels` = Baseline (29 vorbestehende Failures) unveraendert, Server-In-File-Tests `ok` (Step2). Nicht nachgezogen: #1444-Nachzuege (M5-only), #1470/#1472/#1456/#1447/#1454/#1428/#1473 (inert/Spezialfall). A/B-Protokolle: `~/ai-workspace/localAI/ab/ab-*20261221*.json`.
