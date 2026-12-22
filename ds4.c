@@ -65338,7 +65338,8 @@ typedef struct {
     /* Transient scratch for up to cap_tokens */
     ds4_gpu_tensor *token_ids;
     ds4_gpu_tensor *R;
-    ds4_gpu_tensor *ssd_pair_ids;
+    bool ssd_pair_enabled;
+    ds4_gpu_tensor *ssd_pair_ids; /* Only live during a paired sync. */
     ds4_gpu_tensor *ssd_pair_R;
     ds4_gpu_tensor *normed;
     ds4_gpu_tensor *rx;
@@ -75244,8 +75245,6 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_tensor_free(g->mtp_idx_k);
     ds4_gpu_tensor_free(g->token_ids);
     ds4_gpu_tensor_free(g->R);
-    ds4_gpu_tensor_free(g->ssd_pair_ids);
-    ds4_gpu_tensor_free(g->ssd_pair_R);
     ds4_gpu_tensor_free(g->normed);
     ds4_gpu_tensor_free(g->rx);
     ds4_gpu_tensor_free(g->u);
@@ -76062,11 +76061,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
 
     g->token_ids     = m5_alloc_i32(T);
     g->R             = m5_alloc_f32(T * WR * E);
-    if (g->ssd_streaming && g->ssd_n_slots >= NE && m5_ssd_pair_prefill(ctx_cap, cap_tokens)) {
-        g->ssd_pair_ids = m5_alloc_i32(T);
-        g->ssd_pair_R = m5_alloc_f32(T * WR * E);
-        ok = ok && g->ssd_pair_ids && g->ssd_pair_R;
-    }
+    g->ssd_pair_enabled = g->ssd_streaming && g->ssd_n_slots >= NE &&
+                          m5_ssd_pair_prefill(ctx_cap, cap_tokens);
     g->normed        = m5_alloc_f32(T * E);
     g->rx            = m5_alloc_f32(T * E);
     g->u             = m5_alloc_f32(T * E);
@@ -85710,38 +85706,48 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
             s->m5_argmax_valid = false;
         }
-        s->m5_graph.vis_spans = s->sync_images;
-        s->m5_graph.vis_span_count = s->sync_image_count;
-        for (int i = s->checkpoint.len; i < prompt->len;) {
+        ds4_m5_gpu_graph *g = &s->m5_graph;
+        g->vis_spans = s->sync_images;
+        g->vis_span_count = s->sync_image_count;
+        const uint32_t cap = g->cap_tokens;
+        /* With read-ahead, a short second chunk cannot hide next-layer reads. */
+        const uint32_t min_tail = g->ssd_n_slots < 2u * DS4_N_EXPERT ? M5_SSD_PAIR_MIN : cap;
+        const int begin = s->checkpoint.len;
+        int rc = 0;
+        for (int i = begin; i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
-                s->m5_graph.vis_spans = NULL;
-                s->m5_graph.vis_span_count = 0;
                 snprintf(err, errlen, "interrupted");
-                return DS4_SESSION_SYNC_INTERRUPTED;
+                rc = DS4_SESSION_SYNC_INTERRUPTED;
+                break;
             }
             /* A resumed prompt must still reach the original checkpoint boundaries. */
-            const uint32_t cap = s->m5_graph.cap_tokens;
             const uint32_t to_boundary = cap ? cap - (uint32_t)i % cap : 0;
             const uint32_t rem = (uint32_t)(prompt->len - i);
             uint32_t step = rem < to_boundary ? rem : to_boundary;
+            /* Allocate the second residual only for a sync that will process a pair. */
+            if (i == begin && g->ssd_pair_enabled && to_boundary == cap && rem >= cap + min_tail &&
+                !s->sync_image_count && !e->tp.active && !getenv("DS4_M5_CALIBRATE_DIR")) {
+                g->ssd_pair_ids = m5_alloc_i32(cap);
+                if (g->ssd_pair_ids) g->ssd_pair_R = ds4_gpu_tensor_alloc(ds4_gpu_tensor_bytes(g->R));
+                if (!g->ssd_pair_R)
+                    fprintf(stderr, "ds4: insufficient workspace for paired prefill, using single chunks\n");
+            }
             /* Pair mode may only double from an aligned start, or it would
              * overshoot the next checkpoint boundary. */
-            if (s->m5_graph.ssd_pair_R && to_boundary == cap && rem >= cap + M5_SSD_PAIR_MIN &&
+            if (g->ssd_pair_R && to_boundary == cap && rem >= cap + M5_SSD_PAIR_MIN &&
                 !s->sync_image_count && !e->tp.active && !getenv("DS4_M5_CALIBRATE_DIR")) {
                 /* A short second chunk leaves too little work to hide next-layer reads. */
                 if (rem >= 2u * cap) step = 2u * cap;
-                else if (s->m5_graph.ssd_n_slots < 2u * DS4_N_EXPERT) step = rem;
+                else if (g->ssd_n_slots < 2u * DS4_N_EXPERT) step = rem;
             }
             const bool checkpoint = !s->sync_image_count && (s->progress || s->cancel);
             const bool last = (i + (int)step == prompt->len);
             s->m5_argmax_valid = false;
-            if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
+            if (!m5_graph_forward_tokens(g, &e->model, &e->weights,
                                          prompt->v + i, step, false, last || checkpoint ? s->logits : NULL)) {
-                s->m5_graph.vis_spans = NULL;
-                s->m5_graph.vis_span_count = 0;
-                s->checkpoint_valid = false;
                 snprintf(err, errlen, "Mistral 5 GPU prefill failed at token %d", i);
-                return 1;
+                rc = 1;
+                break;
             }
             for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)step;
@@ -85749,14 +85755,22 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = checkpoint;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
-        s->m5_graph.vis_spans = NULL;
-        s->m5_graph.vis_span_count = 0;
-        if (!mistral5_read_greedy_logits(s)) {
-            snprintf(err, errlen, "failed to read Mistral 5 checkpoint logits");
-            return 1;
+        if (g->ssd_pair_ids) {
+            ds4_gpu_tensor_free(g->ssd_pair_ids);
+            ds4_gpu_tensor_free(g->ssd_pair_R);
+            g->ssd_pair_ids = g->ssd_pair_R = NULL;
         }
-        s->checkpoint_valid = true;
-        return 0;
+        g->vis_spans = NULL;
+        g->vis_span_count = 0;
+        if (rc == 0) {
+            if (!mistral5_read_greedy_logits(s)) {
+                snprintf(err, errlen, "failed to read Mistral 5 checkpoint logits");
+                s->checkpoint_valid = false;
+                return 1;
+            }
+        }
+        s->checkpoint_valid = rc == 0 || (rc == DS4_SESSION_SYNC_INTERRUPTED && s->checkpoint.len > 0);
+        return rc;
     }
 #endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
