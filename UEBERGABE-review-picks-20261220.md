@@ -96,3 +96,18 @@ Nach Upstream-Sichtung 21.12.2026 (siehe Issue #1474/PR #1475-Status: alle 16 Pi
 | #1438 `bdda887`+`45e10d6` → `f09e7fc`, `869ff31` | Decode: 3-Stream-Residual, 1024-Thread-Residual, dense keys-only Pfad | Handmerge: `g->cache_f16` im neuen keys-only-Layernorm; Apple-Dedupe (idx_ki-Pairing nur `#ifndef __APPLE__`, #1468 deckt Apple) | 20,65 vs 20,13 t/s (+2,6 %), md5 identisch |
 
 Gates: je Stufe `make -j10` + `make -q` rc=0, `make test-mistral5` ALL PASSED, `ds4_test --metal-kernels` = Baseline (29 vorbestehende Failures) unveraendert, Server-In-File-Tests `ok` (Step2). Nicht nachgezogen: #1444-Nachzuege (M5-only), #1470/#1472/#1456/#1447/#1454/#1428/#1473 (inert/Spezialfall). A/B-Protokolle: `~/ai-workspace/localAI/ab/ab-*20261221*.json`.
+
+
+## 10. Nachtrag 23.12.2026 — Dritte Pick-Welle (6 Commits)
+
+Upstream-Sichtung 23.12.: `antirez/main` weiter `dd23541` (0 neue Commits, nichts gemergt, alle 20 Picks + #1475 offen). Neu gepickt und live gegated (main = Fork = `2f82916`):
+
+| PR / Commits auf main | Was | Anpassung | Wirkung (M4 Max, Q2_K) |
+|---|---|---|---|
+| #1488 `73b3866..ab7f667` (6 Commits) | Grouped-Expert-Prefill in Registern (MXFP4 + Q2_K, up/down, resident+streamed), Router-Gate 4 Experten (M4-Default) | konfliktfrei | 15.738-Tok-Prefill **71,54 s vs. 78,84 s = +10,2 %** (220 vs. 200 t/s), md5 identisch |
+| #1466 `d45a66a` -> `f6a66ae` | Metal-FFN-Buffer fuer Mixer-Scratch wiederverwenden (Views) | ds4.c-Konflikt: m5_cache_f16/SSD_PAIR-Bloecke + `row_f32` mit `m5_mixer_aux_floats` kombiniert, SSD-Pair-Memory-Zeile erhalten | buffers **2,52 -> 2,22 GiB** (planned 97,12), md5 identisch |
+| #1469 `ec14154` -> `c6e831c` | min-p-Cutoff: Gruppen unter Cutoff ueberspringen (Arm64) | konfliktfrei | `test_sampling` OK (2,03x / 7,47x, checksum identisch) |
+| #1457 `64154f0` -> `403c02b` | zweites SSD-Residual erst bei Bedarf allokieren, nach Prefill freigeben | Handmerge Sync-Loop: Boundary-/Progress-/Checkpoint-Logik + `mistral5_read_greedy_logits` behalten, rc/break+Cleanup uebernommen | `DS4_M5_SSD_PAIR=1`-Smoke ok (97,38 GiB, md5 identisch) |
+| #1493 `102c26d`+`29289f7` -> `16e3b2b`, `2f82916` | BPE-Spans/ASCII-Split (Tekken/Qwen) | konfliktfrei | Tokenizer (Upstream: 2,94 vs. 10,06 ms / 256 KiB) |
+
+Gates: `make -j10`/`make -q` 0, `make test-mistral5` ALL PASSED, `make test-mxfp4-metal` PASS, `make tests/test_sampling` OK, `ds4_test --metal-kernels` Baseline 29 unveraendert. A/B-Logs: `~/ai-workspace/localAI/ab/*20261223*`.
