@@ -111,3 +111,16 @@ Upstream-Sichtung 23.12.: `antirez/main` weiter `dd23541` (0 neue Commits, nicht
 | #1493 `102c26d`+`29289f7` -> `16e3b2b`, `2f82916` | BPE-Spans/ASCII-Split (Tekken/Qwen) | konfliktfrei | Tokenizer (Upstream: 2,94 vs. 10,06 ms / 256 KiB) |
 
 Gates: `make -j10`/`make -q` 0, `make test-mistral5` ALL PASSED, `make test-mxfp4-metal` PASS, `make tests/test_sampling` OK, `ds4_test --metal-kernels` Baseline 29 unveraendert. A/B-Logs: `~/ai-workspace/localAI/ab/*20261223*`.
+
+## 11. Nachtrag 25.12.2026 — Vierte Pick-Welle (#1497) + Header-Bereinigung
+
+Upstream-Sichtung 25.12.: main weiter `dd23541`, nichts gemerged, alle 19 Picks offen. Neue PRs: #1495 (ROCm, inert), #1499 (nur resident ohne SSD-Streaming → kein Nutzen im m5f-flash-Profil), #1500 (nur ds4-eval). #1444-Head auf c0bd933 gewandert (M5-only Commit, inert auf M4). HF mistral-5-flash/nano-gguf unveraendert (18.12.).
+
+| Commit | Was | Anpassung | Status |
+|---|---|---|---|
+| #1497 `1b99da6` → `01e5720` | Rewind eines akzeptierten MTP-Paares ohne Prompt-Replay (Issue #1459): getauschte GDP-/Convolution-Puffer zuruecktauschen, erste Logit-Zeile lesen, Predictor-Cursor wiederherstellen — statt State-Verwurf + Voll-Replay. Trifft die Hänger-Klasse vom 19.12. (server_generation_rewind), komplementaer zu #1432 | konfliktfrei (Auto-merge ds4.c + tests/ds4_test.c), base = dd23541 | gelandet, Offline-Gates gruen |
+| `73fb25c` | Verwaiste Deklaration `ds4_gpu_dsv41_shared_gate_up_swiglu_q8_0_tensor` aus ds4_gpu.h entfernt | — | Pick 8b333ab war durch Upstream-V4.1-Speedup (#1073, Merge 4b3aff6) ersetzt worden; nur die .h-Deklaration hatte ueberlebt (kein Kernel, keine Definition, kein Aufrufer im Baum) |
+
+Gates (25.12., oMLX lief parallel — keine Live-Messung am großen Modell): `make -j10` + `make -q` rc=0; ds4-server-md5 `33bf6cdf0936c4c85de67a6c0046f8e2` != Backup `6a91828c6f826fb00d7c680b1bdd96e7`; `make test-mistral5` ALL PASSED (auf final HEAD 73fb25c erneut); `ds4_test --metal-kernels` = Baseline 29 vorbestehende Failures unveraendert; Server-In-File-Tests `ds4-server tests: ok`. Backup: Branch `backup-pre-pick1497-20261225-185652` (= a210fb2) + `*.bak-vor-pick1497-20261225-185652`.
+
+OFFEN (bewusst, Nutzer-Fenster): Live-A/B am M4 Max — derselbe Prompt mit Tool-/Stop-Grenze mitten im akzeptierten Paar, Rewind-Wanduhr vorher/nachher (Fremdmaß M5 Ultra: 26,8 s → 0,2 ms; eigene Messung ist der Beleg), plus md5 über content+reasoning_content gegen Backup-Binary. Erst beim naechsten `m5f-flash`-Start des Nutzers fahrbar (Switcher beendet oMLX).
