@@ -124,3 +124,14 @@ Upstream-Sichtung 25.12.: main weiter `dd23541`, nichts gemerged, alle 19 Picks 
 Gates (25.12., oMLX lief parallel — keine Live-Messung am großen Modell): `make -j10` + `make -q` rc=0; ds4-server-md5 `33bf6cdf0936c4c85de67a6c0046f8e2` != Backup `6a91828c6f826fb00d7c680b1bdd96e7`; `make test-mistral5` ALL PASSED (auf final HEAD 73fb25c erneut); `ds4_test --metal-kernels` = Baseline 29 vorbestehende Failures unveraendert; Server-In-File-Tests `ds4-server tests: ok`. Backup: Branch `backup-pre-pick1497-20261225-185652` (= a210fb2) + `*.bak-vor-pick1497-20261225-185652`.
 
 OFFEN (bewusst, Nutzer-Fenster): Live-A/B am M4 Max — derselbe Prompt mit Tool-/Stop-Grenze mitten im akzeptierten Paar, Rewind-Wanduhr vorher/nachher (Fremdmaß M5 Ultra: 26,8 s → 0,2 ms; eigene Messung ist der Beleg), plus md5 über content+reasoning_content gegen Backup-Binary. Erst beim naechsten `m5f-flash`-Start des Nutzers fahrbar (Switcher beendet oMLX).
+
+## 12. Nachtrag 25.12. abends — Upstream-Merge d8d7f5e (6 Commits)
+
+Upstream main zog dd23541 → d8d7f5e (6 Commits: Responses-API-Streaming/Buffering/max_output_tokens, V4.1-Vision-Tiling + Image-Reuse [inert, kein V4.1-Modell], bc4712c Visible-Transcript-EOS-Fix). Kein gepickter PR gemerged. KV-ABI unveraendert (kein VERSION/PAYLOAD-Wechsel) — bestehende Disk-KV-Caches bleiben gueltig.
+
+Merge 16893bb (Dry-Run im Wegwerf-Worktree, dann ff-only auf main; Backup backup-pre-upstream-20261225-195926). Konflikte ds4_kvstore.c/.h, Aufloesung:
+- **bc4712c ersetzt unsere visible_suffix_offset-Variante aus Pick 0f466a3 (#1433):** Upstream verallgemeinert (engine-/tokens-basiert, prueft KV-Zustand statt Text, Qwen-Newline), verschiebt den Shift vom Probe an den Consumer (generate_job_inner, 14025). Unsere beiden Probe-Call-Sites liefern seither das rohe visible_len; die KVstore-Restore-Call-Site nutzt Upstreams Signatur.
+- **Build-Fehler durch Signaturwechsel:** server_session_sync_multimodal nahm frueher (images, image_count), jetzt (request*, progress*) — unsere Call-Site in append_rendered_suffix_to_live_session angepasst (r, NULL; r ist beim einzigen Aufrufer nie NULL).
+- **Unsere zwei test_mistral5_visible_eos-Assertions auf neues Design gezogen** (rohes visible_len am Probe; Shift-Verhalten deckt Upstreams test_server_vision_live_state.py E2E ab).
+
+Gates (Worktree + Produktionsklon je neu gebaut): make -q 0; md5 ds4-server 37e3c8d3... != Backup 7f6bfcdb...; test-mistral5 ALL PASSED; metal-kernels Baseline 29; ds4-server tests ok. Live-Runden-Test (m5f-flash → KV-kalt/hit → 256er-MTP-Decode → Folge-Request → omlx-only) separat protokolliert: ~/ai-workspace/localAI/roundtrip-20261225.log.
