@@ -135,3 +135,14 @@ Merge 16893bb (Dry-Run im Wegwerf-Worktree, dann ff-only auf main; Backup backup
 - **Unsere zwei test_mistral5_visible_eos-Assertions auf neues Design gezogen** (rohes visible_len am Probe; Shift-Verhalten deckt Upstreams test_server_vision_live_state.py E2E ab).
 
 Gates (Worktree + Produktionsklon je neu gebaut): make -q 0; md5 ds4-server 37e3c8d3... != Backup 7f6bfcdb...; test-mistral5 ALL PASSED; metal-kernels Baseline 29; ds4-server tests ok. Live-Runden-Test (m5f-flash → KV-kalt/hit → 256er-MTP-Decode → Folge-Request → omlx-only) separat protokolliert: ~/ai-workspace/localAI/roundtrip-20261225.log.
+
+## 13. Nachtrag 26.12. — Upstream-Merge 3386db4 (TQ2-Trellis-Engine) + MM64-Trellis-Fix
+
+Upstream main d8d7f5e → 3386db4 (7 Commits): kalibrierte 2-Bit-Trellis-Experten (GGUF-Typen 128=TQ2, 129=TQ2_5) für V4.1 und Mistral 5, ds4-agent-Kompression, HTTP-Upload-Erholung mit 408. Kein eigener PR gemerged. KV-ABI unverändert. HF mistral-5-flash-gguf: neue Datei NemoChonk-Flash-422B-A24B-Preview-Q8_0-TQ2-TQ2_5-layer.gguf (133,75 GiB); README: TQ2 unterbietet IQ2_XXS-Q2_K bei gleicher Größe in der Perplexität, Empfehlung für 128 GB bleibt Q2_K als Start; MXFP4 = Original-Experten.
+
+Merge 205b08d (Worktree-Dryrun, ff-only; Backup backup-pre-upstream-20261226-200520). Konflikte + Auflösungen:
+- ds4.c: Union (mtp_pair_valid + LAB_SCALES-Block; quality-Flag + trellis-Erkennung).
+- ds4_server.c: Upstreams neue int-Rückgabe von read_http_request übernommen, UNSER server_max_body_bytes (256 MiB, Pick 253dc93) bleibt als Limit; Upstreams 413-Testfall (64 MiB+1) auf 256 MiB+1 gezogen (dokumentierte lokale Abweichung).
+- **Eigener Fix 687ffbf (Parity war rot, reines Upstream grün):** kernel_m5_expert_mm64 (Pick #1438) staged über qwen4_mm_stage8 OHNE Trellis-Zweig → Trellis-Modelle lieferten NaN. Trellis-Typen umgehen MM64 jetzt und laufen wie bei reinem Upstream durch kernel_m5_expert_mm (m5_stage8 kann TQ2/TQ2_5). Q2_K/MXFP4-Dispatch unverändert.
+
+Gates (Worktree + Produktionsklon je frisch): make -q 0; md5 ds4-server 90192aea... != Backup 37e3c8d3...; test-mistral5 ALL PASSED inkl. m5_f32_trellis; metal-kernels Baseline 29; ds4-server tests ok. OFFEN: Push auf fork und Live-Runden-Test (roundtrip-Skript, Log roundtrip-20261226.log) — wartet auf Nutzer-Fenster (unbeaufsichtigte Runde).
