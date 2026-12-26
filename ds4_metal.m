@@ -55843,6 +55843,10 @@ int ds4_gpu_m5_expert_mm_tensor(
     }
     const bool reg = (type == 39u || type == 10u) &&
         (reg_env >= 0 ? reg_env : reg_m4 || (type == 39u && (reg_m5u || (reg_m5max && !pool))));
+    /* Our 64-row tile stages weights through qwen4_mm_stage8, which has no
+     * trellis (TQ2/TQ2_5) branch. Route trellis types to the generic
+     * kernel_m5_expert_mm, the same path a pure upstream build uses. */
+    const bool trellis_type = (type == 128u || type == 129u);
     const uint32_t split = (tokens + 127u) / 128u;
     const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
@@ -55863,7 +55867,7 @@ int ds4_gpu_m5_expert_mm_tensor(
                            MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
     static int r64 = -1;
     if (r64 < 0) r64 = !(getenv("DS4_M5_EXPERT_R64") && getenv("DS4_M5_EXPERT_R64")[0] == '0');
-    if (r64 && rows % 64u == 0)
+    if (r64 && !trellis_type && rows % 64u == 0u)
         return m5_dispatch(M5_K_EXPERT_MM64, &args, sizeof(args), b, 6,
                            MTLSizeMake(rows / 64u, ne, tiles), MTLSizeMake(256, 1, 1));
     return m5_dispatch(M5_K_EXPERT_MM, &args, sizeof(args), b, 6,
