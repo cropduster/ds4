@@ -146,3 +146,11 @@ Merge 205b08d (Worktree-Dryrun, ff-only; Backup backup-pre-upstream-20261226-200
 - **Eigener Fix 687ffbf (Parity war rot, reines Upstream grün):** kernel_m5_expert_mm64 (Pick #1438) staged über qwen4_mm_stage8 OHNE Trellis-Zweig → Trellis-Modelle lieferten NaN. Trellis-Typen umgehen MM64 jetzt und laufen wie bei reinem Upstream durch kernel_m5_expert_mm (m5_stage8 kann TQ2/TQ2_5). Q2_K/MXFP4-Dispatch unverändert.
 
 Gates (Worktree + Produktionsklon je frisch): make -q 0; md5 ds4-server 90192aea... != Backup 37e3c8d3...; test-mistral5 ALL PASSED inkl. m5_f32_trellis; metal-kernels Baseline 29; ds4-server tests ok. OFFEN: Push auf fork und Live-Runden-Test (roundtrip-Skript, Log roundtrip-20261226.log) — wartet auf Nutzer-Fenster (unbeaufsichtigte Runde).
+
+## 14. Nachtrag 27.12. — Upstream unveraendert, Cloud-Handover fuer Testfenster eingerichtet
+
+Upstream-Pruefung 27.12. vormittags: antirez/main unveraendert auf 3386db4 (kein Sync noetig, Fork 0/0 synchron, kein gepickter PR gemerged). Watch #1465 hat korrekt gemeldet: neuer head f7deb6e, 16 Commits, darunter "Speed up Mistral 5 Flash Q2_K and Nano MTP on Metal" — direkter Kandidat fuer unser Q2_K-Profil, bleibt aber auf der Watch (16 Commits, konfliktreich gegen #1444/#1466/#1453; Pick erst nach Upstream-Merge oder bewusstem Fenster).
+
+Runden-Test 27.12. 09:24 (roundtrip-20261227.log) ok=True: Plan 97,12 GiB, cold 14,9 s, kv-hit 2,4 s, 256er-MTP 15,3 s, Folge 1,8 s, Tool-Turn 3,9 s, Rueckweg omlx-only OK.
+
+**Cloud-Handover (neu):** Damit ein echter Test mit oMLX-Stop die Agent-Session nicht mehr killt, setzt ~/ai-workspace/scripts/litellm-handover.sh on|off einen markierten, zeitlich begrenzten fallbacks-Block (Qwen3.8-Session-Route -> session-handover-cloud -> session-handover-cloud2) und restartet LiteLLM; der Runden-Test faehrt on/off automatisch im finally. Policy 19.12. (keine stillen Cloud-Fallbacks) gilt ausserhalb des Fensters unveraendert. Zielkette nach Live-Pruefung: DeepSeek Pro direct (1M/32K, tool-call-getestet) -> deepseek-v4-flash-sovereign (Hub-Notnagel); claude-opus-5-5 und gemini-4-neon fielen als Ziele aus (Hub-402, im Mikro-Beweis mit echtem oMLX-Stop live beobachtet). End-to-End-Beweis 27.12.: oMLX gestoppt -> Session-Route antwortete ueber Cloud ("HANDBACK-FREI") -> Switcher omlx-only -> Fenster geschlossen, Readiness 200.
