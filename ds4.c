@@ -77005,9 +77005,6 @@ static void m5_graph_snap_restore(ds4_m5_gpu_graph *g) {
         m5_swap_state(&g->gdp_v_hist[il], &g->mtp_snap_gdp_v_hist[il]);
     }
     g->mtp_state_swapped = !g->mtp_state_swapped;
-    g->pos--;
-    g->mtp_h_rows = 1u;
-    g->mtp_pair_valid = false;
 }
 
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -96894,6 +96891,9 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
             return false;
         }
         m5_graph_snap_restore(g);
+        g->pos--;
+        g->mtp_h_rows = 1u;
+        g->mtp_pair_valid = false;
         g->mtp_pos = g->mtp_pair_first_pos;
         s->m5_argmax_valid = false;
         s->checkpoint.len = pos;

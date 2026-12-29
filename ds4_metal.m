@@ -55257,6 +55257,10 @@ enum {
     M5_K_KV_STORE_F16,
     M5_K_DSA_SCORES_F16,
     M5_K_DSA_SCORES_MM_F16,
+    M5_K_DSA_SCORES_MM_4X4_F16,
+    M5_K_DSA_SCORES_MM_FLASH_F16,
+    M5_K_DSA_SCORES_NANO_F16,
+    M5_K_DSA_SCORES_FLASH_F16,
     M5_K_ATTN_NOPE_MQA_F16,
     M5_K_ATTN_PAIR_F16,
     M5_K_ATTN_QUAD_F16,
@@ -55336,6 +55340,10 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_kv_store_f16",
     "kernel_m5_dsa_scores_f16",
     "kernel_m5_dsa_scores_mm_f16",
+    "kernel_m5_dsa_scores_mm_4x4_f16",
+    "kernel_m5_dsa_scores_mm_flash_f16",
+    "kernel_m5_dsa_scores_nano_f16",
+    "kernel_m5_dsa_scores_flash_f16",
     "kernel_m5_attn_nope_mqa_f16",
     "kernel_m5_attn_pair_f16",
     "kernel_m5_attn_quad_f16",
@@ -55686,16 +55694,19 @@ int ds4_gpu_m5_dsa_select_tensor(
     const bool decode = tiled && n_tokens <= 2u && pos0 >= top_k;
     const uint32_t nq = flash ? 8u : 16u;
     if (decode) {
-        if (!m5_dispatch(flash ? M5_K_DSA_SCORES_FLASH : M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
+        const int kernel = flash ? (cache_f16 ? M5_K_DSA_SCORES_FLASH_F16 : M5_K_DSA_SCORES_FLASH)
+                                 : (cache_f16 ? M5_K_DSA_SCORES_NANO_F16 : M5_K_DSA_SCORES_NANO);
+        if (!m5_dispatch(kernel, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (tiled && (flash ? (n_tokens >= 96u && width - top_k >= 96u) : n_tokens >= 16u)) {
-        if (!m5_dispatch(flash ? M5_K_DSA_SCORES_MM_FLASH : M5_K_DSA_SCORES_MM_4X4,
-                         &args, sizeof(args), b, 4,
+        const int kernel = flash ? (cache_f16 ? M5_K_DSA_SCORES_MM_FLASH_F16 : M5_K_DSA_SCORES_MM_FLASH)
+                                 : (cache_f16 ? M5_K_DSA_SCORES_MM_4X4_F16 : M5_K_DSA_SCORES_MM_4X4);
+        if (!m5_dispatch(kernel, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 63) / 64, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t nq = 32 / idx_heads;
-        if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
+        if (!m5_dispatch(cache_f16 ? M5_K_DSA_SCORES_MM_F16 : M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
