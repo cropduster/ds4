@@ -165,6 +165,18 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+Sometimes a model gets stuck repeating the same passage while thinking.
+The agent looks for passages up to 2,048 tokens long that repeat verbatim
+at least three times and cover at least 384 tokens in a row. When it finds
+one, it adds a short sentence pointing out the loop and closes the thinking
+block. The model can then reply or call a tool. The agent checks again in
+each new thinking block. It leaves replies and tool arguments alone.
+
+Loop escaping is on by default for all models. Use `--no-loop-escaping` to
+start with it off. You can also type `/loop-escaping off` or
+`/loop-escaping on` while the model is working, or just `/loop-escaping`
+to check the current setting.
+
 The agent can look up an earlier exchange with ordinary shell commands. For
 example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
 even after context compaction. The file lives under `~/.ds4/chatlogs/` and
@@ -190,8 +202,12 @@ Sessions are stored in `~/.ds4/kvcache`:
 | `/strip <sha>` | Keep text and title, removing the large KV payload |
 
 Compatible local KV snapshots avoid rebuilding the prompt. Stripped sessions
-and network TP restores require prefill. Sessions containing images cannot yet
-be saved. Saved conversations and traces may contain private information.
+and network TP restores require prefill. When the current context contains
+images, `/save` stores their original bytes in the session file along with
+the tokens, skipping the KV snapshot. `/switch` runs the vision encoder and
+prefills the conversation again. You need the same model with vision enabled,
+but you can move or delete the original images. Saved conversations and
+traces may contain private information.
 
 For Pi, OpenCode, Codex CLI, or Claude Code, use `ds4-server` instead and follow
 the [client setup guide](docs/CLIENTS.md).

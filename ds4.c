@@ -65441,6 +65441,8 @@ typedef struct {
     int32_t         ssd_lru_tail;   /* LRU victim slot */
     uint32_t        ssd_free_next;  /* next never-used slot index */
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
+    uint16_t       *ssd_freq;       /* Decaying demand by layer and logical expert. */
+    uint32_t        ssd_freq_steps;
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
     uint8_t        *ssd_stage_buf;
@@ -65484,8 +65486,10 @@ typedef struct {
     uint32_t        mtp_h_rows;
 } ds4_m5_gpu_graph;
 
-static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
-                           uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows);
+static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                           uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows,
+                           bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes,
+                           bool tensor_parallel, bool cache_f16);
 static void m5_graph_reset(ds4_m5_gpu_graph *g);
 static void m5_graph_free(ds4_m5_gpu_graph *g);
 static bool m5_graph_forward_tokens(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -65509,6 +65513,10 @@ struct ds4_session {
     bool m5_state_ready;
     bool m5_argmax_valid;
     int m5_argmax_tok;
+    float *m5_verify_logits;
+    int m5_rewind_end;             /* End of the last accepted pair, or zero. */
+    bool m5_rewind_gpu;            /* First row is only on the GPU. */
+    uint32_t m5_rewind_mtp_pos;   /* Predictor KV length after its first token. */
     uint64_t m5_mtp_cycles;
     uint64_t m5_mtp_accepted;
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -67887,6 +67895,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
 static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
@@ -67914,13 +67923,9 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
     if (ds4_model_is_mistral5()) {
-        /* Mistral 5 serializes its own layout (mistral5_session_save_payload);
-         * without this the size came from the DeepSeek graph and the
-         * in-memory snapshot buffer was too small. */
         const uint32_t rows = (uint32_t)s->checkpoint.len;
-        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
-               (uint64_t)rows * sizeof(uint32_t) + (uint64_t)DS4_N_VOCAB * sizeof(float) +
-               mistral5_payload_tensor_bytes(rows);
+        return (DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)rows) * sizeof(uint32_t) +
+               (uint64_t)DS4_N_VOCAB * sizeof(float) + mistral5_payload_tensor_bytes(rows);
     }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
@@ -68346,28 +68351,21 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
     return total;
 }
 
-/* Greedy decode reads back only the ID. The committed logits are in row 0
- * after a single token or rejection, row 1 after accepting a draft. */
-static bool mistral5_read_greedy_logits(ds4_session *s) {
+/* Greedy decode downloads only the winning token. Fetch its score row once
+ * if a caller switches to sampling, inspects the scores or takes a snapshot.
+ * The first row of an accepted pair stays available for a later rewind. */
+static bool m5_ensure_logits(ds4_session *s) {
 #ifdef DS4_HAS_MISTRAL5_GPU
-    if (!s->m5_argmax_valid) return true;
-    ds4_m5_gpu_graph *g = &s->m5_graph;
-    const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
-    const uint32_t row = g->mtp_h_rows ? g->mtp_h_rows - 1u : 0u;
-    if (!ds4_gpu_tensor_read(g->logits, row * bytes, s->logits, bytes)) return false;
-    s->m5_argmax_valid = false;
+    if (s->m5_argmax_valid) {
+        const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        const uint64_t off = s->m5_graph.mtp_h_rows == 2 ? bytes : 0;
+        if (!ds4_gpu_tensor_read(s->m5_graph.logits, off, s->logits, bytes)) return false;
+        s->m5_argmax_valid = false;
+    }
 #else
     (void)s;
 #endif
     return true;
-}
-
-/* For readers that return a token: callers pass the result to eval without a
- * range check, and -1 has so far meant an invalid checkpoint. Keep that. */
-static bool mistral5_read_greedy_logits_or_invalidate(ds4_session *s) {
-    if (mistral5_read_greedy_logits(s)) return true;
-    s->checkpoint_valid = false;
-    return false;
 }
 
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
@@ -68390,11 +68388,11 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
         payload_set_err(err, errlen, "failed to capture Mistral 5 graph at checkpoint");
         return 1;
     }
-#endif
-    if (!mistral5_read_greedy_logits(s)) {
-        payload_set_err(err, errlen, "failed to read Mistral 5 logits before snapshot");
+    if (gpu_ok && !m5_ensure_logits(s)) {
+        payload_set_err(err, errlen, "failed to read Mistral 5 checkpoint logits");
         return 1;
     }
+#endif
     const uint32_t rows = (uint32_t)s->checkpoint.len;
     const uint32_t kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
@@ -68540,6 +68538,8 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         payload_set_err(err, errlen, "Mistral 5 checkpoint tensor lengths do not match its layout");
         return 1;
     }
+    s->m5_rewind_end = 0;
+    s->m5_argmax_valid = false;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (gpu_ok && ds4_gpu_synchronize() == 0) {
         token_vec_free(&new_checkpoint);
@@ -68616,15 +68616,18 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         return 1;
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
-    /* The payload omits predictor history. Rebuild it on the next decode. */
+    /* The payload contains the target state only. Resume drafting after
+     * the first fresh target readout, with an empty predictor cache. */
     if (gpu_ok) {
         g->pos = rows;
         g->mtp_pos = 0;
         g->mtp_h_rows = 0;
     }
 #endif
-    st->mtp_pos = 0;
-    st->last_h_valid = false;
+    if (cpu_ok) {
+        st->mtp_pos = 0;
+        st->last_h_valid = false;
+    }
     free(s->checkpoint_images);
     s->checkpoint_images = NULL;
     s->checkpoint_image_count = 0;
@@ -74040,6 +74043,7 @@ static void mistral5_ref_state_reset(mistral5_ref_state *st) {
     }
     st->last_h_valid = false;
     if (st->last_h) memset(st->last_h, 0, DS4_N_EMBD * sizeof(float));
+    st->last_h_valid = false;
     if (st->last_h_prev) memset(st->last_h_prev, 0, DS4_N_EMBD * sizeof(float));
     if (st->mtp_kv_k) memset(st->mtp_kv_k, 0, (size_t)st->cap * kv_dim * sizeof(float));
     if (st->mtp_kv_v) memset(st->mtp_kv_v, 0, (size_t)st->cap * kv_dim * sizeof(float));
@@ -75185,6 +75189,23 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     switch (w->type) {
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     case DS4_TENSOR_Q8_0:
+#ifdef __APPLE__
+        // Only pack full blocks. Narrow projections stay on the generic path.
+        if ((T == 2048u || ((T == 4096u || T == 6144u) && (in_dim == 5632u || out_dim == 5632u))) &&
+            ((in_dim == 3072u && (out_dim == 1536u || out_dim == 3072u || out_dim == 4096u ||
+                                  out_dim == 4608u || out_dim == 9216u || out_dim == 12288u)) ||
+             (out_dim == 3072u && (in_dim == 768u || in_dim == 1536u || in_dim == 4096u ||
+                                   in_dim == 9216u || in_dim == 12288u)) ||
+             (in_dim == 5632u && (out_dim == 1024u || out_dim == 1536u || out_dim == 2560u ||
+                                  out_dim == 5120u || out_dim == 7168u || out_dim == 7680u ||
+                                  out_dim == 8192u || out_dim == 15360u || out_dim == 22528u)) ||
+             (out_dim == 5632u && (in_dim == 1536u || in_dim == 2560u || in_dim == 7168u ||
+                                   in_dim == 8192u || in_dim == 22528u)))) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
+                                              w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
+        }
+#endif
         /* Keep the same activation precision on ROCm for a single token and
          * a two-token MTP verification. The generic Q8 path changes it at T=2. */
         rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
@@ -75205,6 +75226,11 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
                 rc = 1;
                 break;
             }
+        }
+        if (T >= 32u && (in_dim == 3072u || in_dim == 5632u) && out_dim == 512u) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
+                                              w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
         }
 #endif
         rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
@@ -75366,6 +75392,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_lru_prev);
     free(g->ssd_lru_next);
     free(g->ssd_layer_slot);
+    free(g->ssd_freq);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
@@ -75883,6 +75910,18 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     /* Pin any already-cached experts needed by this chunk first so LRU eviction
      * cannot evict a peer expert in the same chunk. */
     const uint64_t pin_mark = ++g->ssd_clock;
+    if (g->ssd_freq) {
+        // Seed the cache from recent prompt routes. A decoded occurrence
+        // has the weight of 16 prompt occurrences. Count even evicted IDs.
+        uint16_t *freq = g->ssd_freq + (size_t)il * NE;
+        if (T >= 64u) memset(freq, 0, NE * sizeof(*freq));
+        const uint32_t start = T > 512u ? (T - 512u) * K : 0u;
+        const uint32_t step = T >= 64u ? 4u : 64u;
+        for (uint32_t i = start; i < total; i++) {
+            const uint32_t e = top_idx[i];
+            if (e < NE && freq[e] <= UINT16_MAX - step) freq[e] += step;
+        }
+    }
     int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     /* The CUDA grid has one channel per cache slot. Bound its width by
      * the busiest actual expert, rather than all tokens times top-k. */
@@ -75921,16 +75960,24 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             slots[i] = slot;
             continue;
         }
-        /* Pick free slot or oldest unpinned LRU tail in O(1) amortized */
+        /* Only replace slots not pinned by the current router. */
         int32_t victim = -1;
         if (g->ssd_free_next < g->ssd_n_slots) {
             victim = (int32_t)(g->ssd_free_next++);
             m5_ssd_lru_insert_head(g, victim);
         } else {
+            // Decode protects repeated routes across layers. Walk from the
+            // tail so ties still favor the oldest evictable slot.
+            uint32_t best = UINT32_MAX;
             for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
-                if (g->ssd_slot_lru[s] < pin_mark) {
+                if (g->ssd_slot_lru[s] >= pin_mark) continue;
+                const int32_t key = g->ssd_slot_key[s];
+                const uint32_t score = g->ssd_freq && T == 1 && key >= 0 ?
+                    g->ssd_freq[(size_t)(key >> 16) * NE + (key & 0xffff)] : 0u;
+                if (score < best) {
                     victim = s;
-                    break;
+                    best = score;
+                    if (!best) break;
                 }
             }
             if (victim < 0) { ok = false; break; }
@@ -76043,12 +76090,12 @@ static void m5_graph_reset(ds4_m5_gpu_graph *g) {
     g->mtp_h_rows = 0;
 }
 
-static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
-                           uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows) {
-    const ds4_model *m = &e->model;
-    const ds4_weights *w = &e->weights;
+static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                           uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows,
+                           bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes,
+                           bool tensor_parallel, bool cache_f16) {
     memset(g, 0, sizeof(*g));
-    g->cache_f16 = m5_cache_f16(e->backend, e->quality);
+    g->cache_f16 = cache_f16;
     if (ctx_cap == 0) ctx_cap = 1u;
     if (cap_tokens == 0) cap_tokens = 1u;
     if (cap_tokens > ctx_cap) cap_tokens = ctx_cap;
@@ -76068,7 +76115,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
     const uint64_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
 
     /* Determine SSD LRU expert cache size & cap_tokens bound before allocating */
-    if (e->ssd_streaming) {
+    if (ssd_streaming) {
         if (m->fd < 0) return false;
         uint32_t n_moe = 0;
         uint64_t up_exp_bytes = 0, dn_exp_bytes = 0;
@@ -76083,9 +76130,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
         if (n_moe > 0) {
             const uint64_t pair_bytes = up_exp_bytes + dn_exp_bytes;
             const uint64_t total_exps = (uint64_t)n_moe * NE;
-            uint32_t n_slots = e->ssd_streaming_cache_experts;
-            if (n_slots == 0 && e->ssd_streaming_cache_bytes > 0 && pair_bytes > 0) {
-                n_slots = (uint32_t)(e->ssd_streaming_cache_bytes / pair_bytes);
+            uint32_t n_slots = ssd_cache_experts;
+            if (n_slots == 0 && ssd_cache_bytes > 0 && pair_bytes > 0) {
+                n_slots = (uint32_t)(ssd_cache_bytes / pair_bytes);
             }
             if (n_slots == 0) {
                 /* Default: up to 40% of GPU working set, bounded by total experts */
@@ -76219,6 +76266,14 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_engine *e,
         g->ssd_free_next    = 0;
         const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
+#ifdef __APPLE__
+        if (!tensor_parallel && E == 5632u && LD == 1536u && FE == 7168u && NE == 512u &&
+            g->ssd_up_exp_bytes == LD * FE / 32u * 17u && g->ssd_dn_exp_bytes == g->ssd_up_exp_bytes &&
+            g->ssd_n_slots >= NE && ds4_gpu_m5_flash_tuning())
+            g->ssd_freq = xcalloc(n_ssd_layers * NE, sizeof(*g->ssd_freq));
+#else
+        (void)tensor_parallel;
+#endif
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
         g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
 #ifdef __APPLE__
@@ -76508,6 +76563,16 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
     }
 
+    if (g->ssd_freq) {
+        // Only demand history ages. Slot mappings and weights stay valid.
+        if (T >= 64u) g->ssd_freq_steps = 0;
+        else if (g->ssd_freq_steps++ == 8u) {
+            g->ssd_freq_steps = 1u;
+            const size_t layers = g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+            for (size_t i = 0; i < layers * NE; i++) g->ssd_freq[i] >>= 1;
+        }
+    }
+
     /* Even a short prompt faults in many experts with an empty cache.
      * On a follow-up, avoid extra reads for a handful of tokens. A large
      * warm cache usually covers almost all routes in a small addition. */
@@ -76754,7 +76819,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
 #ifdef __APPLE__
-            const uint32_t min_group = 64;
+            /* Share loads across short batches or use paired products
+             * for a full block. Both preserve the original route order. */
+            // The two rows of an MTP verification often select the same
+            // expert. Reuse the short-batch products for those rows only.
+            const bool verify = all_logits && T == 2u;
+            const bool nano = (verify || (T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
+                up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
+                K == 10 && NE == 512 && ds4_gpu_m5_nano_tuning();
+            const uint32_t min_group = nano && T < 64u ? T : 64u;
 #else
             const uint32_t min_group = 96;
 #endif
@@ -76776,12 +76849,29 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 const ds4_gpu_tensor *ids = g->ssd_streaming ? g->ssd_slots_gpu : g->top_idx;
                 const uint32_t nw = g->ssd_streaming ? g->ssd_n_slots : NE;
                 ok = ok && ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, g->top_idx, T, K, NE, T);
-                ok = ok && ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, lists, counts,
-                        ids, g->ssd_up_pool, m->map, m->size, l->ffn_up_exps->abs_offset,
-                        up, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp);
-                ok = ok && ds4_gpu_m5_expert_mm_tensor(part, g->moe_h, lists, counts,
-                        ids, g->ssd_dn_pool, m->map, m->size, l->ffn_down_exps->abs_offset,
-                        down, nw, NE, T, K, FE, LD, false, 0);
+#ifdef __APPLE__
+                if (nano && T == 2048u) {
+                    ok = ok && ds4_gpu_m5_nano_pair_tensor(part, g->moe_h, g->latent,
+                            lists, counts, ids, m->map, m->size, l->ffn_up_exps->abs_offset,
+                            l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+                } else if ((T == 2048u || T == 4096u || T == 6144u) &&
+                           LD == 1536u && FE == 7168u && NE == 512u && K == 10u &&
+                           up == down && (up == DS4_TENSOR_MXFP4 || up == DS4_TENSOR_Q2_K) &&
+                           ds4_gpu_m5_flash_tuning()) {
+                    ok = ok && ds4_gpu_m5_flash_pair_tensor(part, g->moe_h, g->latent,
+                            lists, counts, ids, g->ssd_up_pool, g->ssd_dn_pool, nw, T, up,
+                            m->map, m->size, l->ffn_up_exps->abs_offset,
+                            l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+                } else
+#endif
+                {
+                    ok = ok && ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, lists, counts,
+                            ids, g->ssd_up_pool, m->map, m->size, l->ffn_up_exps->abs_offset,
+                            up, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp);
+                    ok = ok && ds4_gpu_m5_expert_mm_tensor(part, g->moe_h, lists, counts,
+                            ids, g->ssd_dn_pool, m->map, m->size, l->ffn_down_exps->abs_offset,
+                            down, nw, NE, T, K, FE, LD, false, 0);
+                }
                 ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(g->routed_acc, part, g->top_w,
                         NULL, NULL, NULL, NULL, T, K, K, LD, 0);
             } else if (g->ssd_streaming) {
@@ -77155,7 +77245,9 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
         ds4_m5_gpu_graph g;
         const uint32_t chunk = getenv("DS4_M5_FT_CHUNK") ? (uint32_t)atoi(getenv("DS4_M5_FT_CHUNK")) : n;
         const uint32_t cap = (chunk > 0 && chunk < n) ? chunk : n;
-        if (!m5_graph_alloc(&g, e, n, cap, cap)) {
+        if (!m5_graph_alloc(&g, model, weights, n, cap, cap,
+                            e->ssd_streaming, e->ssd_streaming_cache_experts,
+                            e->ssd_streaming_cache_bytes, e->tp.active, m5_cache_f16(e->backend, e->quality))) {
             fprintf(stderr, "ds4: failed to allocate Mistral 5 GPU graph\n");
             free(all_logits); free(seq);
             return 1;
@@ -82931,7 +83023,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
         uint32_t cap = m5_prefill_cap((uint32_t)ctx_size, e->prefill_chunk, e->ssd_streaming);
-        while (!m5_graph_alloc(&s->m5_graph, e, (uint32_t)ctx_size, cap, 1u)) {
+        while (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
+                               e->ssd_streaming, e->ssd_streaming_cache_experts,
+                               e->ssd_streaming_cache_bytes, e->tp.active, m5_cache_f16(e->backend, e->quality))) {
             /* The larger default batch may no longer fit next to an existing
              * expert cache. Keep the requested context and cache intact.
              * Honor --prefill-chunk and never let two ranks pick different
@@ -83488,6 +83582,7 @@ void ds4_session_free(ds4_session *s) {
                 100.0 * (double)s->m5_mtp_accepted / (double)s->m5_mtp_cycles);
     }
     ds4_dist_session_free(s->distributed);
+    free(s->m5_verify_logits);
     if (ds4_session_is_cpu(s)) {
         if (s->m5_state_ready) {
             mistral5_ref_state_free(&s->m5_state);
@@ -85436,6 +85531,7 @@ static int m5_check_logits(ds4_session *s, char *err, size_t errlen) {
  * once its matching prefill completes, surfacing worker-side failures
  * here instead of as a gate timeout mid-decode. */
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+    if (s) s->m5_rewind_end = 0;
 #ifndef DS4_NO_GPU
     if (s) s->dspark_rewind_end = 0;
 #endif
@@ -85899,8 +85995,6 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Mistral 5 GPU graph is not initialized");
             return 1;
         }
-        /* A sync that evaluates nothing keeps the greedy winner: the host
-         * logits are still the old ones. */
         if (!s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
             !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
             m5_graph_reset(&s->m5_graph);
@@ -85908,6 +86002,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
             s->m5_argmax_valid = false;
         }
+        if (s->checkpoint.len != prompt->len) s->m5_argmax_valid = false;
         ds4_m5_gpu_graph *g = &s->m5_graph;
         g->vis_spans = s->sync_images;
         g->vis_span_count = s->sync_image_count;
@@ -85965,7 +86060,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         g->vis_spans = NULL;
         g->vis_span_count = 0;
         if (rc == 0) {
-            if (!mistral5_read_greedy_logits(s)) {
+            if (!m5_ensure_logits(s)) {
                 snprintf(err, errlen, "failed to read Mistral 5 checkpoint logits");
                 s->checkpoint_valid = false;
                 return 1;
@@ -87031,6 +87126,7 @@ int ds4_session_argmax(ds4_session *s) {
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (!m5_ensure_logits(s)) return -1;
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
         return argmax_f32_excluding_unrolled8(
                 s->logits, DS4_N_VOCAB, excluded_id);
@@ -87051,6 +87147,7 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (!m5_ensure_logits(s)) return -1;
     const float *logits = session_sampling_logits(s, s->logits, NULL, 0);
     int best = -1;
     float best_logit = DS4_NEG_INF;
@@ -87084,7 +87181,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     if (temperature <= 0.0f && s->presence_penalty == 0.0f && s->m5_argmax_valid) {
         return s->m5_argmax_tok;
     }
-    if (!mistral5_read_greedy_logits_or_invalidate(s)) return -1;
+    if (!m5_ensure_logits(s)) return -1;
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
@@ -87097,6 +87194,7 @@ void ds4_session_mask_token(ds4_session *s, int id) {
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
+    if (!m5_ensure_logits(s)) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
     for (int i = 0; i < k; i++) {
         out[i].id = -1;
@@ -87134,6 +87232,7 @@ int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
 
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
     if (!s || !out || token < 0 || token >= (int)DS4_N_VOCAB) return 0;
+    if (!m5_ensure_logits(s)) return 0;
 
     float max_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -87156,12 +87255,14 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     if (!s || !out || cap < (int)DS4_N_VOCAB) return 0;
+    if (!m5_ensure_logits(s)) return 0;
     memcpy(out, s->logits, (size_t)DS4_N_VOCAB * sizeof(out[0]));
     return (int)DS4_N_VOCAB;
 }
 
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     if (!s || !logits || n != (int)DS4_N_VOCAB) return 1;
+    s->m5_argmax_valid = false;
     memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
     return 0;
 }
@@ -95402,6 +95503,28 @@ fail:
 }
 #endif
 
+/* Both draft rejection and a tool boundary inside an accepted pair keep
+ * token zero. The main KV only needs truncation, but the recurrent layers
+ * need their saved state. MTP has its own cursor since it skips prefill. */
+static void m5_restore_first_token(ds4_session *s) {
+    if (s->m5_state_ready) {
+        mistral5_ref_state *st = &s->m5_state;
+        mistral5_ref_snap_restore(st);
+        memcpy(st->last_h, st->last_h_prev, DS4_N_EMBD * sizeof(float));
+        st->mtp_pos = s->m5_rewind_mtp_pos;
+    }
+#ifdef DS4_HAS_MISTRAL5_GPU
+    else {
+        ds4_m5_gpu_graph *g = &s->m5_graph;
+        m5_graph_snap_restore(g);
+        g->pos--;
+        g->mtp_h_rows = 1;
+        g->mtp_pos = s->m5_rewind_mtp_pos;
+    }
+#endif
+    s->m5_rewind_end = 0;
+}
+
 static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temperature,
                                      int top_k, float top_p, float min_p, uint64_t *rng,
                                      int *accepted, int accepted_cap,
@@ -95468,24 +95591,28 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     }
 
     const bool gpu_greedy = use_gpu && temperature <= 0.0f && s->presence_penalty == 0.0f;
-    float *verify_logits = gpu_greedy ? NULL : xmalloc(2u * (size_t)V * sizeof(float));
+    if (!gpu_greedy && !s->m5_verify_logits)
+        s->m5_verify_logits = xmalloc(2u * (size_t)V * sizeof(float));
+    float *verify_logits = gpu_greedy ? NULL : s->m5_verify_logits;
     int32_t verify_argmax[2] = { -1, -1 };
     const int pair[2] = { first_token, draft };
     s->m5_argmax_valid = false;
+    s->m5_rewind_end = 0;
     if (use_cpu) {
-        mistral5_ref_snap_save(&s->m5_state);
+        s->m5_rewind_mtp_pos = s->m5_state.mtp_pos;
         mistral5_ref_forward_token(m, w, &s->m5_state, pair[0], pos, verify_logits);
+        mistral5_ref_snap_save(&s->m5_state);
         mistral5_ref_forward_token(m, w, &s->m5_state, pair[1], pos + 1u, verify_logits + V);
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
     else if (use_gpu) {
         /* GDP post-tok0 snapshot is captured in-kernel during the T=2 verify pass. */
+        s->m5_rewind_mtp_pos = s->m5_graph.mtp_pos;
         ok = m5_graph_forward_tokens_ex(&s->m5_graph, m, w, pair, 2u, true,
                                         verify_logits, gpu_greedy ? verify_argmax : NULL);
     }
 #endif
     if (!ok) {
-        free(verify_logits);
         s->checkpoint_valid = false;
         if (errlen) snprintf(err, errlen, "Mistral 5 MTP verify forward failed at pos %u", pos);
         return -1;
@@ -95531,38 +95658,23 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
             s->m5_argmax_valid = true;
         } else {
             memcpy(s->logits, verify_logits + V, (size_t)V * sizeof(float));
-            free(verify_logits);
         }
         token_vec_push(&s->checkpoint, first_token);
         token_vec_push(&s->checkpoint, draft);
+        s->m5_rewind_end = s->checkpoint.len;
+        s->m5_rewind_gpu = gpu_greedy;
         s->checkpoint_valid = true;
         accepted[0] = first_token;
         accepted[1] = draft;
         return 2;
     }
 
-    /* Reject draft: on GPU the T=2 verify pass already saved post-tok0 GDP state
-     * in-kernel, populated KV/idx_k at pos, saved mtp_h[0], and computed verify_logits[0..V-1].
-     * Restore the post-tok0 GDP snapshot and rewind pos to pos+1 with ZERO second forward pass! */
-    if (use_cpu) {
-        free(verify_logits);
-        mistral5_ref_snap_restore(&s->m5_state);
-        mistral5_ref_forward_token(m, w, &s->m5_state, first_token, pos, s->logits);
-    }
-#ifdef DS4_HAS_MISTRAL5_GPU
-    else if (use_gpu) {
-        m5_graph_snap_restore(&s->m5_graph);
-        if (gpu_greedy) {
-            s->m5_argmax_tok = (int)verify_argmax[0];
-            s->m5_argmax_valid = true;
-        } else {
-            memcpy(s->logits, verify_logits, (size_t)V * sizeof(float));
-        }
-        free(verify_logits);
-    }
-#endif
-    else {
-        free(verify_logits);
+    m5_restore_first_token(s);
+    if (gpu_greedy) {
+        s->m5_argmax_tok = (int)verify_argmax[0];
+        s->m5_argmax_valid = true;
+    } else {
+        memcpy(s->logits, verify_logits, (size_t)V * sizeof(float));
     }
     token_vec_push(&s->checkpoint, first_token);
     s->checkpoint_valid = true;
@@ -96630,6 +96742,7 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_image_count = 0;
     ds4_session_dspark_capture_invalidate(s);
     s->m5_argmax_valid = false;
+    s->m5_rewind_end = 0;
     if (s->m5_state_ready) mistral5_ref_state_reset(&s->m5_state);
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -96748,6 +96861,24 @@ static bool dspark_rewind_recent(ds4_session *s, int pos) {
 #endif
 
 bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
+    if (s && s->m5_rewind_end && s->checkpoint_valid &&
+        s->checkpoint.len == s->m5_rewind_end && pos == s->m5_rewind_end - 1) {
+        /* Greedy verification only downloads IDs. Fetch the full first
+         * row on demand so the caller can resume with any sampler. */
+        const size_t bytes = (size_t)DS4_N_VOCAB * sizeof(float);
+#ifdef DS4_HAS_MISTRAL5_GPU
+        if (s->m5_rewind_gpu) {
+            if (!ds4_gpu_tensor_read(s->m5_graph.logits, 0, s->logits, bytes)) return false;
+            s->m5_argmax_valid = false;
+        } else
+#endif
+        {
+            memcpy(s->logits, s->m5_verify_logits, bytes);
+        }
+        m5_restore_first_token(s);
+        s->checkpoint.len = pos;
+        return true;
+    }
 #ifdef DS4_NO_GPU
     (void)s; (void)pos;
     return false;
