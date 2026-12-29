@@ -193,3 +193,29 @@ Live-Stand 29.12.2026 14:40: **main = Fork = `22d2216`** (clean; letzter Commit 
 2. Danach die neuen Commits nachziehen: #1443 (zuerst, F16-Kompatibilitaet mit #1465) -> #1429 -> #1477 -> #1457 -> #1444 -> #1438-Test.
 3. Kandidaten: #1505 (klein), #1504 (optional Vision), #1486 (nur MXFP4); #1416/#1449/#1431 auf Watchlist.
 4. Unveraendert offen: PR #1475 (0 Reviews), Issue #1474 (1 Kommentar, unserer).
+
+## 16. Nachtrag 29.12.2026 abends — Upstream-Merge f2593ef + Fixes + #1505/#1504 + Live-Verifikation
+
+**main = Fork = `4c5a71e`** (gepusht, Arbeitsbaum clean, Worktree `wt-m` entfernt). Commits seit 604d644:
+`7d70bdf` Merge f2593ef (#1465 + 5 main-Commits) → `f75bc0f` 573c36f (4-Head-F16-Test, #1474) → `d5ebe12` Fixes → `85a95bb` #1505 → `4c5a71e` #1504.
+
+### Merge-Aufloesung (`7d70bdf`, Konflikte: ds4.c 14, ds4_metal.m 9, metal/mistral5.metal 9, tests/ds4_test.c 2)
+- `metal/mistral5.metal`: Enum/Names-Union (unser `mm128(_f16)` + Upstream `mm_4x4/flash/nano/flash/hist/cut/emit`); Quad-Kernel = **unsere F16-templatisierte Variante** (Upstream-Variante gleiche Mathematik); Experten-Teil = Upstream (`m5_expert_mm_t<Q>` + Panel/Short/Flash-Panel) + unser einzigartiger Block (`m5_expert_tile_r`, `kernel_m5_expert_mm64`, `m5_block_pairs<Q>`, `kernel_m5_expert_mm_reg<Q>`) wieder eingefuegt; alte DSA-Split-Reste (`select1024`-Instanz, unsere `dsa_hist/pick/count/write`) entfernt; Select = unsere Templated-Fassung (template<uint Threads> wiederhergestellt).
+- `ds4_metal.m`: Listen je 75, deckungsgleich; DSA-Dispatch/Select = Upstream-Flow; Quad-Dispatch = Upstream-Gates + unser `DS4_M5_ATTN_QUAD=0`-Switch + `cache_f16`; Experten-Dispatch: unser `reg`-Frühausgang → Upstream `panel`/`short` → unser `R64`-Guard (`!trellis_type`) → Upstream generisch; `tiles`-Formel zusammengeführt. **`m5_order_after_previous()`** vor SELECT sowie vor HIST/CUT/EMIT des Decode-Splits ergaenzt (unser `DS4_M5_CONCURRENT`-Pfad braucht die Barrieren; Upstream kennt den Helper nicht).
+- `ds4.c`: Upstream-`m5_graph_alloc(g,m,w,…)`-Signatur + zusaetzlicher Parameter `bool cache_f16` (Call-Sites `m5_cache_f16(e->backend, e->quality)`); `m5_ensure_logits` statt unserem `mistral5_read_greedy_logits[_or_invalidate]`; `m5_restore_first_token`-Reject-Pfad (Upstream); Sync-Loop kombiniert (Upstream-Zeile `checkpoint.len != prompt->len` + unsere Checkpoint-/SSD-Pair-Logik + `m5_ensure_logits` am Ende); C6 `cpu_ok`-Klammer + Bild-Resets; C7 unser `DS4_M5_F32_TOK`-Pfad + Upstream `dense_gemv`-Gate.
+
+### Fehler + Fix (`d5ebe12`)
+1. **F16-Jagdfehler im Merge-Zustand:** `m5_f32_trellis`/IQ2 chunk=97 `mad≈4.3` ab Token 65/66. Ursache: fuer Mini-Pfade (`idx_heads=8, dim=128, top_k=65`) griff Upstreams Zweig `M5_K_DSA_SCORES_MM` — float-only, las den F16-Index-Key-Cache als float (ab `n > top_k`). Fix: DSA-Dispatch F16-faehig (`…_F16` fuer MM/4X4/FLASH/NANO/FLASH), Enum/Names um 4 `_F16`-Kerne ergaenzt, `dsa_scores_tiled`/`dsa_scores_decode` auf `template<uint H, typename T>` + `float(key)` umgestellt (`M5_DSA_KERNEL`-Instanzen). (Inhaltlich mvid's 4828b58/e6e7bca aus #1443; voller Cherry-Pick kollidiert stark → gezielt die noetigen Teile uebernommen.)
+2. **MTP-Rewind-Doppel-Dekrement:** `decode failed ... position 27` nach Reject (`gpos=26` statt 27). Ursache: unser #1497 erweiterte `m5_graph_snap_restore` um `g->pos--; mtp_h_rows=1; mtp_pair_valid=false`, Upstreams neues `m5_restore_first_token` dekrementiert zusaetzlich. Fix: `m5_graph_snap_restore` wieder reiner Swap (Upstream-Form); unser #1497-Rewind-Block macht `g->pos--; mtp_h_rows=1; mtp_pair_valid=false;` jetzt selbst.
+
+### Picks
+- **#1438** `69099a7` (nur Testreihenfolge) — zurueckgestellt; **#1457** `b1eaacb` — Effekt steckt bereits in Upstream `f2593ef` (Zeile `if (s->checkpoint.len != prompt->len) s->m5_argmax_valid = false;`); **#1443** `4828b58`/`e6e7bca`/`573c36f`: 573c36f gepickt (`f75bc0f`), Meta-Fixes aus e6e7bca in `d5ebe12`; **#1429** (`1eecd37`, `b2b9f63`), **#1477** (`280d2f6`, `ba16328`), **#1444** (7 Commits) — **nicht gepickt**: die Branch-Commits sind gegen die rebasierte Branch-Historie geschrieben und kollidieren stark mit unserer aelteren (gemergten) Pick-Form; die betroffenen Funktionen sind durch den Merge bereits upstream-konform, Parity + Server-/Snapshot-/Visible-EOS-/MTP-Tests sind gruen. Bei Bedarf spaeter als gezielter Patch nachziehen.
+- **#1505** `92f86d6` → `85a95bb` (Konflikt nur Makefile: `test-mistral5` haengt auf Darwin zusaetzlich von `tests/test_metal_session_batch` ab — kombiniert mit unserem `ds4 ds4-server`).
+- **#1504** `1a6d4da` → `4c5a71e` (Bicubic-Resize 1D-Pass, +617/-4; clean).
+
+### Gates (29.12.)
+`make -j10`/`make -q` rc=0; **`make test-mistral5` ALL PASSED** (inkl. Trellis, SSD-Paired-Prefill, Server-/Snapshot-Roundtrip, Visible-EOS, MTP-Speculative-Parity, TP); `make test-mxfp4-metal` PASS; `ds4_test --metal-kernels` Baseline **29** unveraendert; Mini-`--mtp-timing` ok (cycles=11).
+
+### Live-Verifikation (Switcher, zweimal, jeweils Rueckweg `omlx-only`; Logs `~/ai-workspace/localAI/ab/live-*-20261229.{log,json}`)
+- Lauf 1 (bestehender KV-Bestand, gleiche Prompts wie 23.12.): 60.000 Z. → 15.738 Tok, KV-Hit 14.336 (90,7 ms), Rest 1.402 Tok in 13,26 s (~106 t/s), Decode 16,0 t/s avg (64 Tok), wall 17,35 s; 120.000 Z. → 31.682 Tok, **voller KV-Hit** (170,9 ms), Decode 22,39 t/s (32 Tok), wall 1,62 s. Danach 8008 frei, oMLX :2345 (PID 25348).
+- Lauf 2 (**kalt**, neuer Prefix „Bericht vom 29. Dezember 2026, Kennung X9-KALTLAUF-A." + 60.000 Z.): **15.758 Tok → TTFT 70,418 s = 223,8 t/s Prefill** (letzter Chunk 199,33/avg 223,78 t/s), Decode 15,25 t/s avg, wall 74,62 s, md5 `4abf431da752`. Vergleich 23.12.: 15.738 Tok, 71,70 s, 219,5 t/s → **~+2 % Prefill trotz +20 Tokens**, Decode unveraendert. Danach Switcher `omlx-only` rc=0, 8008 frei, oMLX :2345 (PID 25898).
