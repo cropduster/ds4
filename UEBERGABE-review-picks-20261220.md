@@ -154,3 +154,42 @@ Upstream-Pruefung 27.12. vormittags: antirez/main unveraendert auf 3386db4 (kein
 Runden-Test 27.12. 09:24 (roundtrip-20261227.log) ok=True: Plan 97,12 GiB, cold 14,9 s, kv-hit 2,4 s, 256er-MTP 15,3 s, Folge 1,8 s, Tool-Turn 3,9 s, Rueckweg omlx-only OK.
 
 **Cloud-Handover (neu):** Damit ein echter Test mit oMLX-Stop die Agent-Session nicht mehr killt, setzt ~/ai-workspace/scripts/litellm-handover.sh on|off einen markierten, zeitlich begrenzten fallbacks-Block (Qwen3.8-Session-Route -> session-handover-cloud -> session-handover-cloud2) und restartet LiteLLM; der Runden-Test faehrt on/off automatisch im finally. Policy 19.12. (keine stillen Cloud-Fallbacks) gilt ausserhalb des Fensters unveraendert. Zielkette nach Nutzerwunsch (27.12., abends): DeepSeek Flash direct (api.deepseek.com, deepseek/deepseek-flash, 1M/8K, tool-call-getestet) -> deepseek-v4-flash-sovereign (Hub-Notnagel); claude-opus-5-5 und gemini-4-neon fielen als Ziele aus (Hub-402, im Mikro-Beweis mit echtem oMLX-Stop live beobachtet), DeepSeek Pro direct wurde per Nutzerwunsch durch Flash ersetzt. End-to-End-Beweis 27.12.: oMLX gestoppt -> Session-Route antwortete ueber Cloud ("HANDBACK-FREI") -> Switcher omlx-only -> Fenster geschlossen, Readiness 200.
+
+
+## 15. Nachtrag 29.12.2026 — Bestandsaufnahme nach Upstream-Merge #1465 (Fork unveraendert auf 22d2216)
+
+Live-Stand 29.12.2026 14:40: **main = Fork = `22d2216`** (clean; letzter Commit 27.12. 10:39), **108 vor / 24 hinter** `antirez/main` `f2593ef`. Kein ds4-server aktiv (oMLX auf :2345). Im Fork: **23 Upstream-PRs** (16 erste Welle + #1433/#1477/#1466/#1438 + #1488/#1493 + #1497) + eigener Fix #1475 (`2beadec`) + Doku.
+
+### Upstream-Bewegung seit 26.12. (`3386db4` -> `f2593ef`, 24 Commits, davon 5 Merges)
+- **#1465 ist gemergt** (27.12. 18:37, Merge `f2593ef`, head `4caa8c4`, 18 Commits): "Metal: accelerate Mistral 5 Nano and Flash inference on Apple Silicon" (GiorgioOppo + mvid), enthaelt die Merges mvid #17 (KV growth Test) und #18 (M5 gate) sowie die Tuning-Commits `f079975` (capability-gated ueber Apple Silicon), `f7deb6e` (Flash Q2_K Prefill + MTP Paare), `1f2f122`/`8d096bd` (Flash DSA-Decode / Prefill+SSD-Expert-Cache M1 Max), `02ea94c`/`df0ad23`/`a02477e`/`cf326af` (Nano/M1 Max), `62b3bc8` (Flash-Gate 4 Tokens, M5 Ultra), `79f3c10` (signed-zero DSA-Keys), `42ca5cd` (Snapshot-Sizing), `a16f111` (KV growth on demand) — und **`4caa8c4` "Restore up-front KV allocation for Mistral 5"**, das die Growth-Checks/Buffer-Copies/Growth-Tests wieder entfernt (Router-Tests + Flash-SSD-Guard fuer TP bleiben).
+- 5 direkte main-Commits: `6cb0936` (Prompt-Cache behalten, wenn ein Tool in einem MTP-Paar endet), `e0fc459` (Snapshot-Sizing + Zielverteilung/GPU-Score-Row), `dcf41c1` (aktuelle Scores beim Verlassen des Greedy-GPU-Decodings), `859d538` (ds4-agent: exact thinking loops escapen), `315fe17` (Original-Bilder in ds4-agent-Sessions).
+- Sonst kein weiterer Merge seit 20.12.
+
+### Aenderungen an bereits gepickten PRs (alle weiter offen; neu auf `f2593ef` rebased)
+| PR | unser Pick-Stand | neuer Head | Delta | Bewertung |
+|---|---|---|---|---|
+| #1426 | 3 Commits + Snapshot-Commit | `895bb60` | 3 Commits patch-identisch (Rebase), `4ebb6d1` (Snapshot-Sizing) entfallen | beim Merge: Snapshot-Sizing kommt jetzt aus Upstream `e0fc459` |
+| #1429 | `4221456` | `b2b9f63` | +`1eecd37`, +`b2b9f63`: Upstream-Logit-Readback/Restore-Pfad nutzen, altes Readback entfernt | nach Upstream-Merge nachziehen |
+| #1438 | `45e10d6` | `6a0588b` | +`69099a7` (nur Testreihenfolge) | optional |
+| #1443 | `3f918a6` | `e6e7bca` | +`4828b58` (Cache-Konvertierung fuer Upstream-Speicherplaner), +`e6e7bca` (F16-Caches an getunte Metal-Kernels: tatsaechlichen Cache-Typ in Scoring/Quad-Kernels lesen), +`573c36f` (4-Head-F16-Test, deckt #1474) | **zwingend nach Merge** (sonst F16 x getunte Kernels) |
+| #1444 | `b20e5e5` | `e4926bb` | +7 Commits: `e7dd915` alter DSA-Dispatch entfernt, `e4926bb` Upstream-Kurzselector + M5-Split, `c0bd933`/`e43a903`/`4651ce5`/`14b0133`/`d8eedbc` (M5 Max/Ultra) | nach Merge; M4 betrifft v.a. die Integrationscommits |
+| #1457 | `64154f0` | `b506c21` | +`b1eaacb` (Greedy-Ergebnis beim exakten Prompt-Hit behalten) | klein, nach Merge |
+| #1477 | `661e6c7` | `ba16328` | +`280d2f6` (alten visible-key-Helper durch Upstream-Helper ersetzen), +`ba16328` (kompletten Tool-Turn vor EOS-Restore matchen) | nach Merge (bc4712c-Design) |
+| #1432 #1433 #1435 #1437 #1439 #1440 #1446 #1453 #1466 #1468 #1469 #1471 #1488 #1493 #1497 | unveraendert | | | keine Aenderung. #1464: 2. Commit `ee69bb4` (Pixtral 16 Queries, M5 Max) nicht gepickt — inert |
+
+### Neue PRs seit 23.12. (Auswahl)
+- **#1505** (mvid, 28.12., +34/-13): "Keep Mistral 5 out of the generic GPU batch graphs" — Fix fuer #1496: zwei gleichzeitige Mistral-5-Sessions brechen im Batched-Decode auf Metal ab ("Metal graph raw KV cache is not allocated"). Switcher setzt kein `--batched-session` -> derzeit nicht ausgeloest; kleiner Schutz-Pick nach dem Merge.
+- **#1504** (offlineartisan, 27.12., +617/-4): bikubisches Bild-Resize als separable 1D-Paesse (Vision-Preprocessing 19-28x CPU, alle Backends). Kleiner Vision-Gewinn, generisch.
+- **#1499** (mvid, 28.12., +221/-5): `--mistral5-live-checkpoints` (opt-in) — Live-Checkpoints nach Prompt-Edits; nur resident, ohne SSD-Streaming -> fuer m5f-flash inert.
+- **#1447** (mvid, 29.12., +168/-7): Shared+Routed Experts in einer Concurrent Section (gestackt auf #1426) — SSD-Streaming behaelt alten Dispatch -> inert.
+- **#1456** (mvid, 28.12., +49/-3): `DS4_M5_MTP_LOOKUP=1` History-Draft — resident only, SSD-Streaming aus -> inert.
+- **#1431** (mvid, 28.12., +1455/-259): Tool-Kontrolltoken vs. Literaltext, v15-Prompts — Korrektheit Tool-Calls, gross -> Watchlist.
+- **#1416** (jackygurui, 29.12., +1200/-26): KV-Reuse ueber Bild-Turns/Checkpoint-Eviction (fixes #1424; Vision-Sessions verlieren nach erstem Bild cached_tokens) -> Watchlist.
+- **#1449** (jackygurui, 29.12., +1304/-171): Live-KV ueber Ephemeral-Branches/Cancel (fixes #1448) -> Watchlist.
+- #1507 GLM-5.4, #1508/#1495/#1492 ROCm, #1500 eval, #1478 Tokenize-API, #1491 M5-only, #1486 MXFP4-M4-Decode (weiter offen; nur fuer MXFP4-Profil) — nicht picken.
+
+### Empfehlung
+1. `antirez/main` `f2593ef` in den Fork mergen. Dry-Run `git merge-tree --write-tree main antirez/main`: Konflikte in **ds4.c, ds4_metal.m, metal/mistral5.metal, tests/ds4_test.c** (Auto-Merge u.a. Makefile, ds4_gpu.h, ds4_help.c, ds4_kvstore.h, tests/test_session_state.c).
+2. Danach die neuen Commits nachziehen: #1443 (zuerst, F16-Kompatibilitaet mit #1465) -> #1429 -> #1477 -> #1457 -> #1444 -> #1438-Test.
+3. Kandidaten: #1505 (klein), #1504 (optional Vision), #1486 (nur MXFP4); #1416/#1449/#1431 auf Watchlist.
+4. Unveraendert offen: PR #1475 (0 Reviews), Issue #1474 (1 Kommentar, unserer).
