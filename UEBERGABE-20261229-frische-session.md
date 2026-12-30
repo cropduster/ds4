@@ -1,12 +1,12 @@
-# Übergabe für eine frische Session — ds4-clean Cherry-Pick-Fork (Stand 29.12.2026 abends)
+# Übergabe für eine frische Session — ds4-clean Cherry-Pick-Fork (Stand 29.12.2026 abends; Nachtrag 30.12.2026: Upstream c9f4f1e geprüft)
 
-**Zweck:** Alles, was eine neue Hermes-Session braucht, um nahtlos weiterzuarbeiten. Zuerst diese Datei lesen, dann `UEBERGABE-review-picks-20261220.md` Abschnitte 1–16 (Historie + Detailbelege). Arbeitsstand ist **committet und gepusht** (`main` = Fork), nichts unfertig im Baum.
+**Zweck:** Alles, was eine neue Hermes-Session braucht, um nahtlos weiterzuarbeiten. Zuerst diese Datei lesen, dann `UEBERGABE-review-picks-20261220.md` Abschnitte 1–17 (Historie + Detailbelege). Arbeitsstand ist **committet und gepusht** (`main` = Fork), nichts unfertig im Baum.
 
 ---
 
 ## 1. Sofort-Überblick
 
-- **Repo (produktiv):** `~/ai-workspace/localAI/ds4-clean`, Branch `main` = **`2ee7ac6`** = Fork `cropduster/ds4:main` (gepusht, clean). Basis: `antirez/main` ist bis **`f2593ef`** vollständig gemergt (0 Commits hinter, kein Rebase nötig).
+- **Repo (produktiv):** `~/ai-workspace/localAI/ds4-clean`, Branch `main` = **`810649f`** + Doku-Nachtrag 30.12. (Code unverändert; 810649f = Doku-Commit der 29.12.-Übergabe, §2 unten nennt noch 2ee7ac6) = Fork `cropduster/ds4:main` (gepusht, clean). Basis: `antirez/main` ist bis **`f2593ef`** vollständig gemergt. **Nachtrag 30.12.:** `antirez/main` steht auf **`c9f4f1e`** = **11 Commits weiter** (10 Agent-Commits + `a4298d0` min-p 0.005 für Mistral 5); Dry-Run-Merge in Wegwerf-Worktree grün (nur Makefile-Konflikt, Auflösung `test-mistral5: ds4 ds4-server ds4-agent`), Gates `make -j10`, `make test-mistral5`, `make test-session-state` grün — **noch nicht auf main gemergt**; Details `UEBERGABE-review-picks-20261220.md` §17 und §9 unten.
 - **Was drin ist:** 23 Upstream-PRs + eigener Fix zu Issue #1474 (PR #1475) + **#1505** + **#1504** + Upstream-Merge `f2593ef` (#1465 + 5 Fixes). Details §4/§5 und `UEBERGABE-review-picks-20261220.md` §2–§16.
 - **Laufzustand jetzt:** kein ds4-server (Port 8008 frei), **oMLX läuft auf :2345**, LiteLLM :4000, SearXNG :8888. Letzter Switcher-Aufruf: `omlx-only`.
 - **Maschine/Betrieb:** Mac Studio M4 Max, 128 GB, Metal-only. Profil **`m5f-flash`**: Mistral 5 Flash 422B **Q2_K-Experten** (`~/models/ds4/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf`), `--ssd-streaming` 11000 Expert-Slots, `--ctx 262144`, `--mtp`, Disk-KV `~/.ds4/server-kv-m5f`, Agent-Traffic via LiteLLM, Reasoning-Effort high.
@@ -65,8 +65,8 @@ Backup-Branches: `backup-pre-picks-20261220-103427` (= bea31e5), `backup-pre-ups
 ## 5. Bewusst zurückgestellt / offen
 
 - **Nicht gepickte Delta-Commits (29.12.):** #1429 (`1eecd37`, `b2b9f63`), #1477 (`280d2f6`, `ba16328`), #1444 (7 Commits), #1438 (`69099a7` Testreihenfolge). Grund: gegen die rebasierte Branch-Historie geschrieben, kollidieren stark mit unserer älteren, gemergten Pick-Form; betroffene Funktionen sind upstream-konform, Parity + Server-/Snapshot-/Visible-EOS-/MTP-Tests grün. Falls später gewünscht: als gezielter manueller Patch (nicht Cherry-Pick) nachziehen. Effekt von **#1457 `b1eaacb`** steckt bereits in `f2593ef` (`if (checkpoint.len != prompt->len) m5_argmax_valid = false;`).
-- **Watchlist (nicht gepickt):** #1416 (KV-Reuse über Bild-Turns, groß), #1449 (Live-KV über Ephemeral-Branches, groß), #1431 (Tool-Kontrolltoken vs. Literaltext, v15-Prompts, groß), #1486 (MXFP4-Decode M4-only — MXFP4-GGUF wurde 22.12. gelöscht; nur bei neuem MXFP4-Bedarf), #1499/#1447/#1456 (resident-only → inert bei SSD-Streaming), #1491 (M5-only), #1492/#1495/#1508 ROCm, #1507 GLM-5.4.
-- **Upstream-Status:** antirez/main = `f2593ef`; **#1465 gemergt** (27.12.); alle 23 gepickten PRs weiter **offen**; **PR #1475** (unser Fix) 0 Reviews, **Issue #1474** 1 Kommentar (unserer); `UEBERGABE-review-picks-20261220.md` §16 hat die Details.
+- **Watchlist (nicht gepickt):** #1416 (KV-Reuse über Bild-Turns, groß), #1449 (Live-KV über Ephemeral-Branches, groß), #1431 (Tool-Kontrolltoken vs. Literaltext, v15-Prompts, groß), #1486 (MXFP4-Decode M4-only — MXFP4-GGUF wurde 22.12. gelöscht; nur bei neuem MXFP4-Bedarf), #1499/#1447/#1456 (resident-only → inert bei SSD-Streaming), #1491 (M5-only), #1492/#1495/#1508 ROCm, #1507 GLM-5.4, **#1518** (M5F-Draft-Screen opt-in, Gate `!ssd_streaming` → inert bei m5f-flash).
+- **Upstream-Status:** antirez/main = `c9f4f1e` (30.12.; **11 Commits weiter als f2593ef** — 10 Agent-Commits + `a4298d0` min-p 0.005 für Mistral 5 Nano/Flash; Details §17 im Review-Doc). **#1465 gemergt** (27.12.); **24 der 25 gepickten PRs offen — #1497 geschlossen** (28.12., „superseded by 6cb0936", Inhalt seit Merge f2593ef im Baum). **PR #1475** (unser Fix) 0 Reviews, **Issue #1474** 1 Kommentar (unserer). **Nachtrag 30.12.:** neuer Kandidat **#1513** (server: `\u0000` in Request-Bodies → `\ufffd`, +37 Z., Cherry-Pick clean, Server-Tests ok); **#1518** (M5F-Draft-Screen, opt-in, Gate `!ssd_streaming` → für m5f-flash inert) auf Watchlist; #1505/#1429-Köpfe aktualisiert (nur Makefile-Aufräum-Commit + Merge, nicht nachziehen); Deltas #1429/#1477/#1438/#1444 bleiben zurückgestellt (auf Merge-Stand weiter konfliktär).
 - **Prüfskripte** (29.12. in `cache/scratch`, evtl. gepruned): `live-test-20261229.py` (Warm/KV-Hit), `live-test2-20261229.py` (Kaltlauf) → Kopie im Skill-Script `scripts/ds4-live-bigprompt.py`.
 
 ---
@@ -96,8 +96,18 @@ Backup-Branches: `backup-pre-picks-20261220-103427` (= bea31e5), `backup-pre-ups
 ## 8. Wichtige Pfade & Befehle
 
 - Repo: `~/ai-workspace/localAI/ds4-clean` · Switcher: `~/ai-workspace/ds4/DwarfStar4-Mode-Switch.command` · GGUF: `~/models/ds4/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf` (Symlink `ds4flash.gguf` in Worktrees nötig!) · Disk-KV: `~/.ds4/server-kv-m5f` · AB-Logs: `~/ai-workspace/localAI/ab/`.
-- Doku: `UEBERGABE-review-picks-20261220.md` (§1–7 Review-Picks, §8 Bug #1435×#1443, §9–11 Wellen, §12–14 Upstream-Merges, §15 Bestandsaufnahme, §16 Merge f2593ef) + `BUG-20261220-m5-attn-quad-f16.md`.
+- Doku: `UEBERGABE-review-picks-20261220.md` (§1–7 Review-Picks, §8 Bug #1435×#1443, §9–11 Wellen, §12–14 Upstream-Merges, §15 Bestandsaufnahme, §16 Merge f2593ef, §17 Bestandsaufnahme 30.12. c9f4f1e) + `BUG-20261220-m5-attn-quad-f16.md`.
 - Skill-Skripte: `scripts/run-server-tests.sh`, `ds4-ab-decode.py`, `ds4-ab-toolturn.py`, `ds4-prefill-ab.py`, `ds4-roundtrip.py`, `ds4-live-bigprompt.py` (neu; Switcher-Start → Kalt-Prompt → Log → `omlx-only` im finally).
 - Gates: `make -j10 && make -q`, `make test-mistral5`, `make test-mxfp4-metal`, `./ds4_test --metal-kernels`, Server-Tests via `scripts/run-server-tests.sh <repo>` (erwartet `ds4-server tests: ok`).
 
 **Merksatz:** Upstream-Fortschritt nur per `git fetch` + Delta-Doku; F16-Cache ist unser Default → jeder neue Upstream-Kernel muss `cache_f16`-fähig verdrahtet sein; unser Concurrent-Pfad braucht `m5_order_after_previous()`; nach jedem Switcher-Test zurück auf `omlx-only`.
+
+---
+
+## 9. Nachtrag 30.12.2026 — Upstream-Prüfung (Fork unverändert auf `810649f`)
+
+- **Delta:** `git fetch antirez --prune` → `antirez/main` = `c9f4f1e`; `git rev-list --count --left-right antirez/main...main` = **11 hinter / 116 voraus**. Die 11 Commits: 10 „Agent:"-Commits (ds4_agent.c, neues ds4_agent_api.h, tests/test_agent_api.py etc. — kein ds4-server-Pfad, ds4_agent.c im Fork unberührt) + **`a4298d0`** „Use min-p 0.005 by default for Mistral 5 Nano and Flash" (Engine-Default min_p=0.005 für Mistral 5; unser Switcher setzt `--default-min-p 0.005` ohnehin → keine Verhaltensänderung). Branches ergo/glm5.2/kimi-k3/laguna-s2.1: 0 Mistral-Treffer.
+- **Dry-Run-Merge grün** (Wegwerf-Worktree, nicht auf main): Konflikt **nur Makefile** → `test-mistral5: ds4 ds4-server ds4-agent` (Darwin-Blöcke behalten); `make -j10` rc=0 (11 s), `make -q` rc=0, `make test-mistral5` ALL PASSED (70 s), `make test-session-state` rc=0 (43 s, inkl. neuem `test_mistral5_sampling`).
+- **PR-Status:** 24/25 gepickte PRs offen; **#1497 geschlossen** (superseded durch Upstream `6cb0936`, seit Merge f2593ef im Baum). #1505 (`bb1561f8`) und #1429 (`6c13dd46`) haben neue Köpfe = nur Makefile-Aufräum-Commit (`f55b9f0a`/`a9358b9a`) + Merge der 11 Upstream-Commits → **nicht nachziehen**. Deltas #1429/`1eecd37e`+`b2b9f631`, #1477/`280d2f6`+`ba163286`, #1438/`69099a7`, #1444 (7 Commits) auf Merge-Stand gegengetestet: weiter Konflikt → zurückgestellt.
+- **Neue PRs:** **#1513** (server: `\u0000`-Escapes in Request-Bodies → `\ufffd`, +37 Z., ds4_server.c) = sauberer Cherry-Pick auf Merge-Stand, Server-Tests „ds4-server tests: ok" → **kleiner Kandidat**. **#1518** (M5F-Draft-Screen, opt-in `DS4_METAL_M5_DRAFT_SCREEN=1`, Gate `!ssd_streaming && !quality && !tp && MISTRAL5_FLASH && Q8_0` + nur greedy) → **inert bei m5f-flash**, Watchlist. #1512 (V4.1-Bild-Embeddings, Branch mit 267k-Zeilen-Ballast), #1510 (CUDA), #1507/#1473 (GLM) → skip.
+- **Nächste Schritte:** 1) `git merge antirez/main` (Makefile-Auflösung s.o.), Gates, `git push fork main`; 2) optional `git cherry-pick -x 761fb064` (#1513) mit Server-Tests; 3) §17 im Review-Doc ist die Detailbelegstelle. **Nichts gemergt in dieser Session; main = 810649f.**

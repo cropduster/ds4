@@ -219,3 +219,38 @@ Live-Stand 29.12.2026 14:40: **main = Fork = `22d2216`** (clean; letzter Commit 
 ### Live-Verifikation (Switcher, zweimal, jeweils Rueckweg `omlx-only`; Logs `~/ai-workspace/localAI/ab/live-*-20261229.{log,json}`)
 - Lauf 1 (bestehender KV-Bestand, gleiche Prompts wie 23.12.): 60.000 Z. → 15.738 Tok, KV-Hit 14.336 (90,7 ms), Rest 1.402 Tok in 13,26 s (~106 t/s), Decode 16,0 t/s avg (64 Tok), wall 17,35 s; 120.000 Z. → 31.682 Tok, **voller KV-Hit** (170,9 ms), Decode 22,39 t/s (32 Tok), wall 1,62 s. Danach 8008 frei, oMLX :2345 (PID 25348).
 - Lauf 2 (**kalt**, neuer Prefix „Bericht vom 29. Dezember 2026, Kennung X9-KALTLAUF-A." + 60.000 Z.): **15.758 Tok → TTFT 70,418 s = 223,8 t/s Prefill** (letzter Chunk 199,33/avg 223,78 t/s), Decode 15,25 t/s avg, wall 74,62 s, md5 `4abf431da752`. Vergleich 23.12.: 15.738 Tok, 71,70 s, 219,5 t/s → **~+2 % Prefill trotz +20 Tokens**, Decode unveraendert. Danach Switcher `omlx-only` rc=0, 8008 frei, oMLX :2345 (PID 25898).
+
+## 17. Nachtrag 30.12.2026 — Bestandsaufnahme Upstream c9f4f1e (11 Commits), Kandidaten #1513/#1518, #1497 geschlossen
+
+**Live-Stand 30.12.2026:** `main` = Fork = **`810649f`** plus Doku-Nachtrag §17 (dieser Commit; Code unverändert seit 810649f; 810649f ist der Doku-Commit der 29.12.-Übergabe — §1 der Übergabedatei nennt noch 2ee7ac6). Gegen `antirez/main` **`c9f4f1e`**: **11 hinter / 116 voraus** (Upstream-Bewegung 28.12. 16:54 bis 29.12. 21:11, keine Merges). Kein ds4-server (8008 frei), oMLX :2345. **24 der 25 gepickten Upstream-PRs offen — #1497 ist geschlossen** (28.12., „superseded by 6cb0936 on main": Inhalt steckt seit Merge f2593ef in unserem Baum; lokaler Pick `1b99da6` bleibt vorerst unverändert). Eigener PR #1475: 0 Reviews; Issue #1474: 1 Kommentar (unserer).
+
+### Upstream-Bewegung `f2593ef` → `c9f4f1e` (11 Commits, 14 Dateien, +2187/−226)
+- **Ein Commit mit Server-/Modellrelevanz:** `a4298d0` „Use min-p 0.005 by default for Mistral 5 Nano and Flash" (+30/−11: README, docs/MODELS.md, docs/SERVER.md, ds4.c, ds4_help.c, tests/test_session_state.c + neuer `test_mistral5_sampling`): `ds4_apply_qwen4_sampling_defaults` setzt für Mistral 5 (Nano **und** Flash) min_p=0.005, wenn nicht explizit gesetzt (vorher nur Nano 0.005, Flash DS4_DEFAULT_MIN_P=0.05); explizite Werte inkl. 0 bleiben. **Für unser Profil keine Verhaltensänderung** — der Switcher setzt `--default-min-p 0.005` (M5F_MIN_P) ohnehin; der Engine-Default ist jetzt nur auch ohne Flag konsistent.
+- **10 „Agent:"-Commits** (antirez; ds4_agent.c, neues ds4_agent_api.h 1139 Z., tests/test_agent_api.py 345 Z., tests/test_agent_compaction.py, tests/test_mistral5_parity.py +26 Z. `test_agent_prompt`, Makefile/ds4_help.c/README/QA): c380053, 2be6726, 33b631a, 9591ffd, 93e877f, 689f28b, c6a5d06, e3ebba9, 281baea, c9f4f1e. Kein ds4-server-Pfad betroffen; `ds4_agent.c` ist im Fork unverändert (kein Konflikt).
+- **Branches:** ergo +46, glm5.2 +9, kimi-k3 +16, laguna-s2.1 +17 — alle **ohne Mistral-Treffer** (`git log main..antirez/<b> | grep -ci mistral` = 0); ds4f-mxfp4/glm-5.3-flash/responses-api +0. Keine Aktion.
+
+### Dry-Run-Merge (Wegwerf-Worktree, 30.12., nicht auf main übernommen)
+- Konflikt **nur Makefile** (`test-mistral5`: unser Darwin-Block `tests/test_metal_session_batch` + `ds4 ds4-server` vs. Upstream `ds4 ds4-agent`). Auflösung: `test-mistral5: ds4 ds4-server ds4-agent`, Darwin-Blöcke (`tests/test_metal_session_batch`, später `ds4_test`) unverändert. Alle anderen gemeinsamen Dateien Auto-Merge (docs/SERVER.md, ds4.c, ds4_help.c, tests/test_mistral5_parity.py, tests/test_session_state.c).
+- Gates im Merge-Zustand: `make -j10` rc=0 (11 s), `make -q` rc=0, **`make test-mistral5` ALL MISTRAL 5 PARITY TESTS PASSED** (70 s), **`make test-session-state` rc=0** (43 s, inkl. neuem `test_mistral5_sampling`). Lokale Symbole erhalten: loop_guard 36, default_sampling 38, g_default_reasoning_effort 6, DS4_M5_ATTN_QUAD 1, m5_order_after_previous 5; ds4_help.c trägt beide Help-Zeilen (`--default-reasoning-effort`, „Mistral 5 defaults … min-p 0.005").
+
+### Geänderte Köpfe bereits gepickter PRs (seit 29.12. abends)
+| PR | Pick-Stand | neuer Head | Neu | Bewertung |
+|---|---|---|---|---|
+| #1505 | `92f86d6` (`85a95bb`) | `bb1561f8` | +`f55b9f0a` (Makefile: Darwin-Prereq getrennt halten, bereitet `ds4 ds4-agent` vor) + Merge der 11 Upstream-Commits | **nicht nachziehen**: f55b9f0a kollidiert mit unserem Makefile (getestet) und ist durch die Merge-Auflösung überflüssig |
+| #1429 | `b2b9f63` | `6c13dd46` | +`a9358b9a` (Makefile: Server-Prereq getrennt) + Merge Upstream | Makefile-Teil überflüssig; die zwei offenen Deltas bleiben offen |
+| #1443/#1444/#1457/#1477/#1438/#1426 | — | unverändert (Köpfe identisch zu 29.12.) | — | Deltas bleiben wie am 29.12. zurückgestellt |
+
+**Auf Merge-Stand gegengetestet, weiter Konflikt (nicht gepickt):** #1429 `1eecd37e`/`b2b9f631` (ds4.c), #1477 `280d2f6`/`ba163286` (ds4_kvstore.c/.h), #1438 `69099a7` (tests/ds4_test.c, nur Testreihenfolge), #1444 7 Deltas ab `e7dd915` (ds4.c, ds4_metal.m, metal/mistral5.metal, tests/ds4_test.c).
+
+### Neue PRs seit 29.12. abends
+- **#1518** (mvid, 30.12., 1 Commit `8cde48fc`, +304/−8, 6 Dateien): „Screen Mistral 5 Flash draft rows on Metal before the Q8 readout (opt-in)" — env `DS4_METAL_M5_DRAFT_SCREEN=1`; Gate `!inspect_only && glm_mtp && !quality && !ssd_streaming && !tp.active && MISTRAL5_FLASH && Q8_0 output && ds4_gpu_m5_flash_tuning()`; genutzt nur bei `temperature<=0 && presence_penalty==0`; 221,5 MiB Screen-Scratch; Fremdmaß M5 Ultra **resident** +~3 % Decode. **Für m5f-flash inert** (SSD-Streaming an; Sampling-Defaults temp 1/top-p 1/min-p 0.005). Cherry-Pick auf Merge-Stand: Konflikt metal/mistral5.metal + tests/ds4_test.c. → **Watchlist** (nur resident/greedy interessant).
+- **#1513** (francosax, 29.12., 1 Commit `761fb064`, +37/−0, ds4_server.c): „server: replace \u0000 escapes in request bodies instead of rejecting them" — `\u0000` im JSON-Body wird in-place zu `\ufffd` (statt „invalid JSON request"); Tool-Output mit Binärdaten bricht die Konversation nicht mehr; Test `test_request_body_replaces_nul_escapes`. **Cherry-Pick auf Merge-Stand CLEAN**; Server-In-File-Tests (`run-server-tests.sh`) → `ds4-server tests: ok`. → **kleiner Kandidat**, generisch (nicht Mistral-spezifisch), risikoarm.
+- **#1512** (jonathanmaxberman, 29.12.): Branch = 37 Commits / 267.933 Zeilen (m1max-Baum) gegen base f2593ef — Fork-Ballast, Thema V4.1-Bild-Embeddings; nicht Mistral-5-Flash → **nicht picken**.
+- **#1510** (matteopillon, 29.12.): CUDA-Expert-Cache/io_uring (auch Mistral 5) — CUDA-only, **skip**. **#1507** GLM-5.4 (draft), **#1473** GLM-5.3 (TP=2), #1508/#1495/#1492 ROCm, #1500 eval — **skip**.
+- Watchlist unverändert: #1431, #1416, #1449, #1486, #1499, #1447, #1456, #1491, #1492, #1495, #1508, #1507 — neu dazu: **#1518**.
+
+### Empfehlung
+1. `antirez/main` `c9f4f1e` mergen (nur Makefile-Konflikt; Auflösung s.o.), Gates `make -j10 && make -q`, `make test-mistral5`, `make test-session-state`, dann `git push fork main`.
+2. **#1513** als kleinen Server-Fix mitnehmen (clean, Server-Tests grün).
+3. #1518 auf Watchlist; #1429/#1477/#1438/#1444-Deltas zurückgestellt; die Makefile-Aufräum-Commits aus #1505/#1429 nicht übernehmen.
+4. Offen wie gehabt: eigener PR #1475 (0 Reviews), Issue #1474.
