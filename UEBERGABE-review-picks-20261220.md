@@ -254,3 +254,5 @@ Live-Stand 29.12.2026 14:40: **main = Fork = `22d2216`** (clean; letzter Commit 
 2. **#1513** als kleinen Server-Fix mitnehmen (clean, Server-Tests grün).
 3. #1518 auf Watchlist; #1429/#1477/#1438/#1444-Deltas zurückgestellt; die Makefile-Aufräum-Commits aus #1505/#1429 nicht übernehmen.
 4. Offen wie gehabt: eigener PR #1475 (0 Reviews), Issue #1474.
+
+**Vollzug 30.12.2026 (Merge ausgeführt):** `main` = **`c090675b`** = Merge `antirez/main` `c9f4f1e` (Eltern `71190ea8` [Doku] + `c9f4f1ed`; Backup `backup-pre-upstream-c9f4f1e-20261230-104259`). Konflikt **nur Makefile** wie im Dry-Run gelöst (`test-mistral5: ds4 ds4-server ds4-agent`). Gates am Merge-Commit: `make -j10` rc=0 (10 s), `make -q` rc=0, **`make test-mistral5` ALL MISTRAL 5 PARITY TESTS PASSED**, **`make test-session-state` rc=0**, **`make test-mxfp4-metal` rc=0**, **`./ds4_test --metal-kernels` = 29 Failures (Baseline unverändert)**, `run-server-tests.sh` → **`ds4-server tests: ok`**. Rev-list danach: **0 hinter / 118 voraus** (vor Doku-Commit). **#1513 nicht mitgenommen** (bleibt Kandidat für einen eigenen Pick). Push `fork main` erfolgt mit diesem Doku-Commit.
